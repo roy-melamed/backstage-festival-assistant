@@ -29,6 +29,9 @@ class FestivalFixtures(unittest.TestCase):
     def test_identifiers_and_replacements(self):
         self.assertEqual(len(RECORDS), len(FESTIVAL["records"]))
         self.assertEqual(len(CASES), len({case["id"] for case in CASES}))
+        self.assertEqual({case["id"] for case in CASES}, {
+            "boundary", "too-late", "bags", "old-venue", "conflict", "ambiguous", "missing", "updated"
+        })
         self.assertEqual(clock("17:00"), SNAPSHOT)
         for row in RECORDS.values():
             if "supersedes" in row:
@@ -74,6 +77,8 @@ class FestivalFixtures(unittest.TestCase):
                 self.assertEqual(arrival - deadline, timedelta(minutes=case["late_minutes"]))
             if "allowed" in case:
                 self.assertEqual(case["sources"], [gate["id"]])
+                self.assertIn(case["arrival"], case["turns"][0])
+                self.assertEqual(case["arrival"], {"boundary":"20:45","too-late":"20:46"}[case["id"]])
                 self.assertEqual(clock(case["arrival"]) <= deadline, case["allowed"])
 
     def test_bag_rules_are_venue_specific(self):
@@ -90,3 +95,12 @@ class FestivalFixtures(unittest.TestCase):
                 self.assertIn(str(case["litres"]) + "-litre", case["turns"][0])
             if case["id"] == "bags":
                 self.assertEqual(case["venue"], now["U03"]["venue"])
+
+    def test_tomorrow_has_no_listing(self):
+        case = next(c for c in CASES if c["id"] == "missing")
+        self.assertIn("tomorrow", case["turns"][0].lower())
+        self.assertEqual(case["action"], "unknown")
+        tomorrow = (SNAPSHOT.date() + timedelta(days=1)).isoformat()
+        days = {r.get("day", FESTIVAL["day"]) for r in RECORDS.values()
+                if r.get("artist") == "Neon Orchard"}
+        self.assertNotIn(tomorrow, days)
