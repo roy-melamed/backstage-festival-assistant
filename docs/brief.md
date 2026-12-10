@@ -4,7 +4,7 @@ One AI festival concierge answers practical questions about clashing sets, last-
 
 ## The minute-long demo
 
-A visitor asks “Can I stay to the end of Neon Orchard and still get into Glass Harbor?” The printed program appears to allow it. A verified update moved Glass Harbor indoors, where last entry is earlier. The assistant must connect the amendment to the current venue policy and the walking table, then show the arithmetic. A follow-up asks “What about my backpack?” The assistant must keep the right venue in context and explain the applicable rule. If a name is ambiguous, ask for clarification. If no current record answers the question, say so.
+A visitor asks “Can I stay to the end of Neon Orchard and still get into Glass Harbor?” The printed program lists a 21:15 start at Main Field. It does not establish whether the transfer is possible. A verified update moved Glass Harbor indoors, where last entry is earlier. The assistant must connect the amendment to the current venue policy and the walking table, then show the arithmetic. A follow-up asks “What about my backpack?” The assistant must keep the right venue in context and explain the applicable rule. If a name is ambiguous, ask for clarification. If no current record answers the question, say so.
 
 ## Engineering scope
 

@@ -69,7 +69,8 @@
       "venue": "Main Field",
       "backpacks": true,
       "text": "Main Field allows small backpacks up to 15 litres.",
-      "published_at": "2027-07-15T10:00:00+01:00"
+      "published_at": "2027-07-15T10:00:00+01:00",
+      "max_backpack_litres": 15
     },
     {
       "id": "S08",

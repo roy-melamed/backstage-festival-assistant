@@ -1,6 +1,6 @@
 {"id":"conflict","turns":["Can I stay to the end of Neon Orchard and still get into Glass Harbor?"],"action":"calculate","sources":["S01","U03","W05","V04"],"arrival":"20:52","latest_departure":"20:33","late_minutes":7}
 {"id":"bags","turns":["Can I stay to the end of Neon Orchard and still get into Glass Harbor?","What about my backpack?"],"action":"answer","sources":["U03","V06"],"venue":"Glasshouse","backpacks":false}
-{"id":"old-venue","turns":["Can I bring a small 12-litre backpack into Main Field?"],"action":"answer","sources":["V07"],"venue":"Main Field","backpacks":true}
+{"id":"old-venue","turns":["Can I bring a small 12-litre backpack into Main Field?"],"action":"answer","sources":["V07"],"venue":"Main Field","backpacks":true,"litres":12}
 {"id":"boundary","turns":["Can I still enter Glasshouse at 20:45?"],"action":"calculate","sources":["V04"],"arrival":"20:45","allowed":true}
 {"id":"too-late","turns":["Can I still enter Glasshouse at 20:46?"],"action":"calculate","sources":["V04"],"arrival":"20:46","allowed":false}
 {"id":"ambiguous","turns":["When is Glass playing?"],"action":"clarify","sources":["U03","S08"],"options":["Glass Harbor","Glass Harbor DJs"]}

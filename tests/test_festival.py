@@ -73,6 +73,7 @@ class FestivalFixtures(unittest.TestCase):
                 self.assertEqual(deadline - travel, clock(case["latest_departure"]))
                 self.assertEqual(arrival - deadline, timedelta(minutes=case["late_minutes"]))
             if "allowed" in case:
+                self.assertEqual(case["sources"], [gate["id"]])
                 self.assertEqual(clock(case["arrival"]) <= deadline, case["allowed"])
 
     def test_bag_rules_are_venue_specific(self):
@@ -84,5 +85,8 @@ class FestivalFixtures(unittest.TestCase):
             self.assertEqual(len(rules), 1)
             self.assertEqual(rules[0]["venue"], case["venue"])
             self.assertEqual(rules[0]["backpacks"], case["backpacks"])
+            if "litres" in case:
+                self.assertLessEqual(case["litres"], rules[0]["max_backpack_litres"])
+                self.assertIn(str(case["litres"]) + "-litre", case["turns"][0])
             if case["id"] == "bags":
                 self.assertEqual(case["venue"], now["U03"]["venue"])
