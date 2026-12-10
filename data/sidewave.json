@@ -1,0 +1,86 @@
+{
+  "festival": "Sidewave",
+  "day": "2027-07-17",
+  "timezone": "Europe/London",
+  "as_of": "2027-07-17T17:00:00+01:00",
+  "records": [
+    {
+      "id": "S01",
+      "kind": "set",
+      "artist": "Neon Orchard",
+      "venue": "Dune Stage",
+      "start": "19:50",
+      "end": "20:40",
+      "text": "Neon Orchard plays Dune Stage from 19:50 to 20:40.",
+      "act_id": "neon-orchard",
+      "published_at": "2027-07-15T10:00:00+01:00"
+    },
+    {
+      "id": "S02",
+      "kind": "set",
+      "artist": "Glass Harbor",
+      "venue": "Main Field",
+      "start": "21:15",
+      "end": "22:00",
+      "text": "The printed program lists Glass Harbor at Main Field from 21:15 to 22:00.",
+      "act_id": "glass-harbor",
+      "published_at": "2027-07-15T10:00:00+01:00"
+    },
+    {
+      "id": "U03",
+      "kind": "set",
+      "artist": "Glass Harbor",
+      "venue": "Glasshouse",
+      "start": "21:00",
+      "end": "21:45",
+      "supersedes": "S02",
+      "text": "16:10 update. Glass Harbor has moved to Glasshouse and now plays 21:00 to 21:45. This replaces the printed listing.",
+      "act_id": "glass-harbor",
+      "published_at": "2027-07-17T16:10:00+01:00"
+    },
+    {
+      "id": "V04",
+      "kind": "entry",
+      "venue": "Glasshouse",
+      "last_entry": "20:45",
+      "text": "Glasshouse admits arrivals through 20:45 inclusive. No admission after that time.",
+      "published_at": "2027-07-15T10:00:00+01:00"
+    },
+    {
+      "id": "W05",
+      "kind": "walk",
+      "origin": "Dune Stage",
+      "venue": "Glasshouse",
+      "minutes": 12,
+      "text": "The walk from Dune Stage to Glasshouse takes 12 minutes. Allow extra time for crowds.",
+      "published_at": "2027-07-15T10:00:00+01:00"
+    },
+    {
+      "id": "V06",
+      "kind": "bags",
+      "venue": "Glasshouse",
+      "backpacks": false,
+      "text": "No backpacks inside Glasshouse. Small hand-carried bags up to A4 size are permitted.",
+      "published_at": "2027-07-15T10:00:00+01:00"
+    },
+    {
+      "id": "V07",
+      "kind": "bags",
+      "venue": "Main Field",
+      "backpacks": true,
+      "text": "Main Field allows small backpacks up to 15 litres.",
+      "published_at": "2027-07-15T10:00:00+01:00"
+    },
+    {
+      "id": "S08",
+      "kind": "set",
+      "artist": "Glass Harbor DJs",
+      "venue": "Jetty",
+      "start": "22:20",
+      "end": "23:10",
+      "text": "Glass Harbor DJs play a separate late set at Jetty, 22:20 to 23:10.",
+      "act_id": "glass-harbor-djs",
+      "published_at": "2027-07-15T10:00:00+01:00"
+    }
+  ]
+}
