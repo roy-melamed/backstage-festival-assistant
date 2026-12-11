@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 from .corpus import bag_claims, clock, entry_policy_supported, instant, normalize, walk_evidence_supported
 
 
-def matches(text, names):
+def named_spans(text, names):
     spans = []
     for identity, label in names.items():
         for match in re.finditer(r"(?<!\w)" + re.escape(normalize(label)) + r"(?!\w)", text):
@@ -15,7 +15,32 @@ def matches(text, names):
     for start, end, identity in sorted(spans, key=lambda span: (span[0], -span[1])):
         if not selected or selected[-1][1] <= start:
             selected.append((start, end, identity))
-    return list(dict.fromkeys(identity for _, _, identity in selected))
+    return selected
+
+
+def matches(text, names):
+    return list(dict.fromkeys(identity for _, _, identity in named_spans(text, names)))
+
+
+def directed_endpoints(text, names):
+    roles: dict[str, set[str]] = {"origin": set(), "destination": set()}
+    previous_end = 0
+    for start, end, identity in named_spans(text, names):
+        prefix = text[previous_end:start]
+        if re.search(r"\bor (?:the )?$", prefix):
+            return []
+        if re.search(r"\b(?:from|leave|leaving|depart(?:ing)?(?: from)?|set off from"
+                     r"|stay(?:ing)? (?:to|until) (?:the )?end of) (?:the )?$", prefix):
+            roles["origin"].add(identity)
+        if re.search(r"\b(?:to|into|enter(?:ing)?|reach|catch|make(?: it to)?"
+                     r"|arrive at|get in at|last entry (?:at|for)) (?:the )?$", prefix):
+            roles["destination"].add(identity)
+        previous_end = end
+    origin, destination = roles["origin"], roles["destination"]
+    if len(origin) == len(destination) == 1 and not origin & destination:
+        return [next(iter(origin)), next(iter(destination))]
+    return []
+
 
 
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
@@ -68,7 +93,7 @@ def clock_mentions(message):
             continue
         if period:
             hour = hour % 12 + 12 * (period not in {"am", "inthemorning"})
-        times.append((match.start(), f"{hour:02}:{minute:02}"))
+        times.append((match.start(), match.end(), f"{hour:02}:{minute:02}"))
     for match in relative_times:
         if not match[3]:
             invalid = True
@@ -79,10 +104,35 @@ def clock_mentions(message):
         hour += 12 if period not in {"am", "inthemorning"} else 0
         delta = {"quarter to": -15, "quarter past": 15, "half past": 30}[match[1].lower()]
         hour, minute = divmod((hour * 60 + delta) % 1440, 60)
-        times.append((match.start(), f"{hour:02}:{minute:02}"))
+        times.append((match.start(), match.end(), f"{hour:02}:{minute:02}"))
     for match in re.finditer(r"\b(noon|midnight)\b", message, re.I):
-        times.append((match.start(), "12:00" if match[0].lower() == "noon" else "00:00"))
+        times.append((match.start(), match.end(), "12:00" if match[0].lower() == "noon" else "00:00"))
     return sorted(times), invalid
+
+
+def time_relation(message, start, end):
+    prefix = normalize(message[:start])
+    suffix = normalize(message[end:])
+    modifiers = (
+        ("at_or_after", r"at or after|no earlier than|not earlier than|not before|at least|from"),
+        ("after", r"not by"),
+        ("by", r"at or before|no later than|not later than|not after|by"),
+        ("after", r"after|later than|past"),
+        ("before", r"before|earlier than"),
+        ("uncertain", r"around|about|roughly|approximately|near|close to|circa|between|until"
+                      r"|following|shortly|above|below|beyond|under|over|not at|instead of|other than|not"),
+    )
+    if re.search(r"\b(?:around|about|roughly|approximately|circa) (?:at|after|before|by)$", prefix):
+        return "uncertain"
+    default = "exact" if not prefix or re.search(r"\b(?:at|exactly|precisely)$", prefix) else "uncertain"
+    relation = next((kind for kind, pattern in modifiers if re.search(rf"\b(?:{pattern})$", prefix)), default)
+    if re.match(r"(?:or later|onwards?|and after)\b", suffix):
+        return "at_or_after" if relation in {"exact", "at_or_after"} else "uncertain"
+    if re.match(r"(?:or earlier|at the latest|and before)\b", suffix):
+        return "by" if relation in {"exact", "by"} else "uncertain"
+    if re.match(r"(?:ish|give or take|approximately|or|to|plus|minus)\b", suffix):
+        return "uncertain"
+    return relation
 
 
 def resolve(message, snapshot, context):
@@ -95,17 +145,18 @@ def resolve(message, snapshot, context):
     acts = matches(text, snapshot["acts"])
     venues = matches(text, snapshot["venues"])
     mentions, invalid_time = clock_mentions(message)
-    times = [value for _, value in mentions]
+    times = [value for _, _, value in mentions]
+    relations = [time_relation(message, start, end) for start, end, _ in mentions]
     departure = DEPARTURE.search(message.lower())
     departure_times = []
     if departure:
-        for position, value in mentions:
+        for position, end, value in mentions:
             if position < departure.end():
                 continue
             between = normalize(message[departure.end():position])
             if re.search(r"\b(?:arriv\w*|reach|get into|last entry|cut ?off|starts?)\b", between):
                 break
-            if re.search(r"\b(?:after|before|around|about|roughly|approximately)$", between):
+            if time_relation(message, position, end) != "exact":
                 invalid_time = True
             departure_times.append(value)
     volume = re.search(r"(?<![\d.-])(\d{1,5}(?:\.\d{1,3})?)\s*[- ]?\s*(?:lit(?:re|er)s?|l)\b",
@@ -120,7 +171,7 @@ def resolve(message, snapshot, context):
     elif len(acts) >= 2 and re.search(r"\b(stay|make|reach|get|walk|catch|transfer|end|leave|depart|admitted)\b", text):
         kind = "transfer"
     elif len(venues) == 2 and (departure or re.search(
-            r"\b(make it|get in|last entry|cut off|cutoff|admitted|before doors|still enter)\b", text)):
+            r"\b(make it|get in(?:to)?|last entry|cut off|cutoff|admitted|before doors|still enter)\b", text)):
         kind = "transfer"
     elif len(venues) == 2 and re.search(r"\b(walk|walking|transfer)\b", text):
         kind = "walk"
@@ -182,7 +233,14 @@ def resolve(message, snapshot, context):
             venues = [carried["venue"]]
     if carried.get("pending") and kind is None and acts:
         kind = "set"
-    return {"day": day, "kind": kind, "acts": acts, "venues": venues,
+    direction = []
+    if kind in {"transfer", "walk"}:
+        if kind == "transfer" and len(acts) == 2:
+            direction = directed_endpoints(text, {act: snapshot["acts"][act] for act in acts})
+        elif not acts or kind == "walk":
+            direction = directed_endpoints(text, {venue: snapshot["venues"][venue] for venue in venues})
+    return {"day": day, "kind": kind, "acts": acts, "venues": venues, "direction": direction,
+            "time_relations": relations,
             "candidates": list(dict.fromkeys(candidates)), "times": times,
             "volume": float(volume[1]) if volume else None,
             "bag": bag[0] if bag else ("backpack" if volume_reply else carried["bag_topic"] if venue_switch else ""),
@@ -335,7 +393,10 @@ class Decision:
         if kind == "transfer":
             if len(acts) != 2 and (acts or len(venues) != 2):
                 self.stop("clarify", "Which two sets or venues are you trying to get between?")
-            return await self.transfer(acts, venues)
+            direction = req["direction"]
+            if not direction:
+                self.stop("clarify", "Where are you leaving from, and where are you going?")
+            return await self.transfer(direction if acts else [], direction if not acts else [])
         if kind == "set":
             if len(acts) != 1:
                 self.stop("clarify", "Which act’s schedule would you like to check?")
@@ -353,9 +414,9 @@ class Decision:
                                f'from {start} to {end}.{revision}',
                                [row], self.destination(row), history=history)
         if kind == "walk":
-            if len(venues) != 2:
+            if len(venues) != 2 or not req["direction"]:
                 self.stop("clarify", "Which venue are you leaving, and where are you going?")
-            row = await self.route(*venues)
+            row = await self.route(*req["direction"])
             return self.result("answer", f'The listed walk from {row["origin"]} to {row["venue"]} '
                                f'takes {row["minutes"]} minutes. Allow extra time for crowds.', [row])
         if kind not in {"entry", "bags"}:
@@ -406,6 +467,17 @@ class Decision:
         arrival = clock(self.day, times[0], self.snapshot["timezone"])
         deadline = clock(self.day, cutoff, self.snapshot["timezone"])
         late = int((arrival.astimezone(timezone.utc) - deadline.astimezone(timezone.utc)).total_seconds() / 60)
+        relation = req["time_relations"][0]
+        if relation != "exact":
+            sources = [*provenance, gate]
+            if (relation == "after" and late >= 0) or (relation == "at_or_after" and late > 0):
+                return self.result("calculate", f"No. Last entry at {label} is {cutoff}, inclusive.",
+                                   sources, context)
+            if relation in {"before", "by"} and late <= 0:
+                return self.result("calculate", f"Yes. Last entry at {label} is {cutoff}, inclusive.",
+                                   sources, context)
+            self.stop("clarify", f"Last entry at {label} is {cutoff}, inclusive. What time will you arrive?",
+                      sources, context)
         unit = "minute" if late == 1 else "minutes"
         message = (f"No. {times[0]} is {late} {unit} after last entry at {cutoff}."
                    if late > 0 else f"Yes. {label} admits arrivals through {cutoff}, inclusive.")
@@ -432,7 +504,7 @@ class Decision:
     async def transfer(self, acts, venues):
         req = self.request
         explicit = req["departure_times"]
-        if req["invalid_time"] or len(explicit) > 1 or (req["times"] and not explicit):
+        if req["invalid_time"] or len(req["times"]) > 1 or (req["times"] and not explicit):
             self.stop("clarify", "What time would you leave? Include AM or PM if needed.")
         if not explicit and (not acts or DEPARTURE.search(req["message"].lower())):
             self.stop("clarify", "What time would you leave? Include AM or PM if needed.")
@@ -546,7 +618,7 @@ class Decision:
             if (walk["origin_id"] != first["venue_id"] or walk["venue_id"] != second["venue_id"]):
                 return False
         elif (not self.request["departure_times"]
-              or self.request["venues"] != [walk["origin_id"], walk["venue_id"]]):
+              or self.request["direction"] != [walk["origin_id"], walk["venue_id"]]):
             return False
         cutoff = clock(self.day, gate["last_entry"], self.snapshot["timezone"])
         departure = self.transfer_departure(sets)

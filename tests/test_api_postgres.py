@@ -274,3 +274,67 @@ class BrowserSessionContract(unittest.IsolatedAsyncioTestCase):
             purse = await send("Are purses allowed at Jetty?")
             self.assertEqual(purse["state"], "unknown")
             self.assertEqual(purse["sources"], [])
+
+    async def test_route_roles_and_entry_bounds_through_chat(self):
+        from httpx import ASGITransport, AsyncClient
+        from backstage.api import create_app
+
+        fixture = json.loads(RAW)
+        fixture["records"].append({
+            "id": "W22", "kind": "walk", "origin": "Glasshouse", "venue": "Dune Stage",
+            "minutes": 3, "text": "The walk from Glasshouse to Dune Stage takes 3 minutes.",
+            "published_at": "2027-07-16T10:00:00+01:00",
+        })
+        store = SessionStore(json.dumps(fixture).encode())
+        async with AsyncClient(transport=ASGITransport(app=create_app(store)),
+                               base_url="http://localhost:8000") as client:
+            async def send(question):
+                response = await client.post("/api/chat", json={
+                    "message": question, "revision": 0, "conversation": None, "turn_id": str(uuid4()),
+                })
+                self.assertEqual(response.status_code, 200, response.text)
+                return response.json()
+
+            for question in (
+                "Can I get into Glasshouse if I leave Dune Stage at 20:32?",
+                "If I leave Dune Stage at 20:32, can I still enter Glasshouse?",
+            ):
+                answer = await send(question)
+                self.assertEqual(answer["state"], "calculate")
+                self.assertIn("20:44", answer["message"])
+                self.assertCountEqual([row["id"] for row in answer["sources"]], ["W05", "V04"])
+            for question, source in (
+                ("How long is the walk to Glasshouse from Dune Stage?", "W05"),
+                ("How long is the walk to Dune Stage from Glasshouse?", "W22"),
+            ):
+                answer = await send(question)
+                self.assertEqual([row["id"] for row in answer["sources"]], [source])
+            for question in (
+                "Can I still get into Glasshouse and Dune Stage if I leave at 20:32?",
+                "How long is the walk between Dune Stage and Glasshouse?",
+                "Can I get into Glasshouse if I leave Dune Stage around 20:32?",
+            ):
+                answer = await send(question)
+                self.assertEqual(answer["state"], "clarify")
+                self.assertEqual(answer["sources"], [])
+
+            for phrase, state, prefix in (
+                ("at 20:45", "calculate", "Yes."),
+                ("after 20:45", "calculate", "No."),
+                ("before 20:45", "calculate", "Yes."),
+                ("by 20:45", "calculate", "Yes."),
+                ("after 20:44", "clarify", "Last entry"),
+                ("before 20:46", "clarify", "Last entry"),
+                ("at or after 20:45", "clarify", "Last entry"),
+                ("at 20:45 or later", "clarify", "Last entry"),
+                ("around 20:45", "clarify", "Last entry"),
+                ("not before 20:45", "clarify", "Last entry"),
+                ("above 20:45", "clarify", "Last entry"),
+                ("towards 20:45", "clarify", "Last entry"),
+                ("approximately after 20:45", "clarify", "Last entry"),
+            ):
+                with self.subTest(phrase=phrase):
+                    answer = await send(f"Can I enter Glasshouse {phrase}?")
+                    self.assertEqual(answer["state"], state)
+                    self.assertTrue(answer["message"].startswith(prefix), answer["message"])
+                    self.assertEqual([row["id"] for row in answer["sources"]], ["V04"])
