@@ -39,9 +39,14 @@ def directed_endpoints(text, names, *, acts=(), departing=False):
         ):
             roles["origin"].add(identity)
         if (identity in acts
-                and re.match(r" (?:s set )?(?:ends|finishes|wraps up|has (?:ended|finished))\b", text[end:])
+                and re.match(
+                    r" (?:s (?:set|show|performance|slot) )?(?:ends?|finish(?:es)?|wraps? up|is (?:over|done)|comes to an end"
+                    r"|has (?:ended|finished)|to (?:end|finish))\b", text[end:]
+                )
                 and (not prefix or re.search(
-                    r"\b(?:after|once|when|(?:stay(?:ing)?|wait(?:ing)?) (?:there )?until) $", prefix
+                    r"\b(?:after|once|when|if|as soon as|(?:stay(?:ing)?|wait(?:ing)?) (?:there )?until|wait(?:ing)? for"
+                    r"|watch(?:ing)?|see(?:ing)?|hear(?:ing)?)"
+                    r" (?:(?:the )?(?:set|show|performance|slot) (?:by|from|of) )?$", prefix
                 ))):
             roles["origin"].add(identity)
         if DESTINATION.search(prefix) or (
@@ -65,7 +70,9 @@ ORIGIN = re.compile(
 )
 DESTINATION = re.compile(
     r"\b(?:to|into|inside|enter(?:ing)?|reach|catch|make(?: it (?:over )?to)?|in time for|arrive at|get in at|last entry (?:at|for)"
-    r"|(?:let|admit) (?:me|us) (?:in at|into|to)|admission (?:at|to)|doors? (?:at|of))"
+    r"|(?:get (?:in|inside)|be (?:let in|admitted)|arrive) (?:(?:over|back|there) )?at"
+    r"|(?:get into|enter) (?:the )?(?:venue|stage|hall) at"
+    r"|(?:let|admit) (?:me|us) (?:in (?:(?:over|back) )?at|into|to)|admission (?:at|to)|doors? (?:at|of))"
     r"(?: (?:straight|directly|on time))* (?:the )?$"
 )
 DEPARTURE = re.compile(
@@ -78,7 +85,15 @@ ENTRY = re.compile(
     r"|let (?:me|us|people) in|let (?:in|inside)|stop admitting|doors? (?:clos(?:e|es|ing)|shut)"
     r"|doors?(?: .{0,48})? (?:be|still) open|last chance to get in|too late)\b"
 )
-VOLUME = re.compile(r"(?<![\d.-])(\d{1,5}(?:\.\d{1,3})?)\s*[- ]?\s*(?:lit(?:re|er)s?|l)\b", re.I)
+VOLUME = re.compile(r"(?<![\w.,+~−-])([0-9]{1,5}(?:\.[0-9]{1,3})?)\s*-?\s*(?:lit(?:re|er)s?|l)\b", re.I)
+VOLUME_UNIT = re.compile(r"\blit(?:re|er)s?\b|(?:\d|\b)l\b", re.I)
+CAPACITY_SUBJECT = r"(?:it|mine|this one|that one|my one|my (?:back ?pack|rucksack|bag)|the (?:back ?pack|rucksack|bag))"
+CAPACITY_BAG = r"(?:back ?packs?|rucksacks?|bags?|handbags?|purses?|totes?|ones?)"
+CAPACITY_ALLOWED = r"(?:allowed|ok|okay|acceptable|fine|permitted)"
+CAPACITY_RELATION = (
+    r"(?:is|s|holds?|fits?|takes?|has(?: a capacity of)?|carries|comes in at"
+    r"|(?:is|s) (?:rated|listed)(?: for| as| at)?)"
+)
 BACKPACKS = {"backpack", "backpacks", "back pack", "back packs", "rucksack", "rucksacks"}
 CLOCK = re.compile(
     r"(?<![\w:])(?P<hour>\d{1,2})(?:(?P<separator>[:.])(?P<minute>\d{2}))?"
@@ -170,6 +185,52 @@ def time_relation(message, start, end):
     return relation
 
 
+def exact_capacity(message, venue_labels):
+    """Accept a single quantity only in a supported capacity statement or question."""
+    amounts = list(VOLUME.finditer(message))
+    if len(amounts) != 1:
+        return None
+    amount = amounts[0]
+    raw_before, raw_after = message[:amount.start()].rstrip(), message[amount.end():].strip()
+    if (raw_before.endswith(("-", "−", "/", ".")) or re.search(r"[0-9],$", raw_before)
+            or re.match(r"[-−/]", raw_after) or re.search(r"[+±~≈≠≤≥<>=]", raw_before + raw_after)):
+        return None
+    raw_after = re.sub(r"\b(?:on\s+)?[0-9]{4}-[0-9]{2}-[0-9]{2}[.!?]*$", "", raw_after, flags=re.I)
+    before, after = normalize(raw_before), normalize(raw_after)
+    after = re.sub(r"\b(?:on )?(?:today|tomorrow|yesterday|" + "|".join(WEEKDAYS) + r")$", "", after).strip()
+    for label in venue_labels:
+        venue = re.escape(normalize(label))
+        before = re.sub(rf"^(?:at|in|inside) (?:the )?{venue}(?: |$)", "", before)
+        after = re.sub(rf"(?:^| )(?:at|in|inside|into|to) (?:the )?{venue}$", "", after).strip()
+    before = re.sub(r"^(?:here|there)(?: |$)", "", before)
+    after = re.sub(r"(?:^| )(?:here|there)$", "", after).strip()
+    if re.fullmatch(
+        rf"(?:{CAPACITY_SUBJECT} (?:(?:actually|only) )?{CAPACITY_RELATION}(?: a)?"
+        r"|(?:the |its )?capacity(?: is)?|mine|my one|this one|that one)", before
+    ):
+        allowed = after in {"", "of capacity", "when full"}
+    elif re.fullmatch(r"(?:would|is|does)", before):
+        allowed = bool(re.fullmatch(rf"(?:be )?(?:fit|work|count|{CAPACITY_ALLOWED})", after))
+    elif re.fullmatch(
+        r"(?:(?:can|could|may|should) (?:i|we) (?:bring|take|carry|use|have)"
+        r"|is it (?:ok|okay|allowed|permitted|fine) to (?:bring|take|carry)"
+        r"|(?:what|how) about|is|are|would|i (?:have|own|am bringing))?(?: ?(?:my|our|the|a|an))?"
+        r"(?: ?(?:small|large|compact|regular|standard))?", before
+    ) and re.match(rf"{CAPACITY_BAG}\b", after):
+        allowed = bool(re.fullmatch(
+            rf"{CAPACITY_BAG}(?: (?:is |are |be )?(?:{CAPACITY_ALLOWED}|fit|work))?", after
+        ))
+    else:
+        allowed = before in {"", "what about", "how about", "just", "exactly"} and (
+            not after or bool(re.fullmatch(
+                rf"(?:for {CAPACITY_SUBJECT}|mine|{CAPACITY_SUBJECT} {CAPACITY_RELATION}"
+                rf"|is (?:its|the) capacity|is what {CAPACITY_SUBJECT} holds)", after
+            ))
+        )
+    value = float(amount[1])
+    return value if allowed and value > 0 else None
+
+
 def resolve(message, snapshot, context):
     text = normalize(message)
     try:
@@ -198,11 +259,8 @@ def resolve(message, snapshot, context):
             invalid_time = True
         departure_times.append(value)
     volumes = list(VOLUME.finditer(message))
-    volume = volumes[0] if len(volumes) == 1 else None
-    if volume and (re.search(r"\b(?:around|roughly|approximately|at least|up to|more than|less than|or|between)$",
-                             normalize(message[:volume.start()]))
-                   or re.match(r"(?:or|to|at least|at most)\b", normalize(message[volume.end():]))):
-        volume = None
+    capacity_mentioned = bool(volumes or VOLUME_UNIT.search(message))
+    volume = exact_capacity(message, [snapshot["venues"][venue] for venue in venues]) if capacity_mentioned else None
     bag = re.search(r"\b(back\s?packs?|rucksacks?|bags?|handbags?|purses?|totes?|a[34])\b", text)
     bag_policy = re.search(r"\b(?:what (?:can i|i can|may i) (?:bring|carry|take)"
                            r"|what (?:items|belongings) (?:are allowed|can i bring)"
@@ -259,10 +317,10 @@ def resolve(message, snapshot, context):
                 acts, candidates = selections, []
     bag_name = bag[0] if bag else ""
     bag_topic = carried.get("bag_topic")
-    if kind is None and volumes:
+    if kind is None and capacity_mentioned:
         target_context = venues or acts or carried.get("venue") or carried.get("act")
-        before = normalize(message[:volumes[0].start()])
-        after = normalize(message[volumes[-1].end():])
+        before = normalize(message[:volumes[0].start()]) if volumes else text
+        after = normalize(message[volumes[-1].end():]) if volumes else ""
         venue_suffix = (
             len(venues) == 1 and after in {
                 f"at {normalize(snapshot['venues'][venues[0]])}",
@@ -273,12 +331,20 @@ def resolve(message, snapshot, context):
         referential_capacity = re.search(
             r"\b(?:it|mine|this one|that one|my one)\b.*"
             r"\b(?:is|s|holds?|fits?|takes?|has|carries|capacity|rated|listed|comes in at)\b", text
-        ) or re.search(r"\b(?:would|is|does)\b.*\b(?:fit|work|count|ok|okay|allowed|acceptable|fine)\b", text)
+        ) or re.search(r"\b(?:would|is|does)\b.*\b(?:fit|work|count|ok|okay|allowed|acceptable|fine)\b", text) or (
+            bool(re.fullmatch(rf"(?:for {CAPACITY_SUBJECT}|is (?:its|the) capacity)", after))
+        )
         stated_capacity = before in {"capacity", "capacity is", "the capacity is", "its capacity is"}
         if target_context and (bare_capacity or bag_topic or carried.get("pending_detail") == "backpack_volume"):
             kind = "bags"
-            if bare_capacity or referential_capacity or stated_capacity:
+            if (bare_capacity or referential_capacity or stated_capacity or volume is not None
+                    or re.match(rf"{CAPACITY_SUBJECT}\b", text)):
                 bag_name = bag_topic or "backpack"
+    if kind is None and bag_topic and re.fullmatch(
+        rf"(?:is|are|would) (?:a |the )?(?:small |large |compact |regular |standard )?"
+        rf"ones? (?:be )?{CAPACITY_ALLOWED}(?: here| there)?", text
+    ):
+        kind, bag_name = "bags", bag_topic
     if (kind is None and len(venues) == 1 and bag_topic
             and re.search(r"^(?:(?:and|what about|how about|at|instead) )", text)):
         kind, bag_name = "bags", bag_topic
@@ -311,8 +377,8 @@ def resolve(message, snapshot, context):
     return {"day": day, "kind": kind, "acts": acts, "venues": venues, "direction": direction,
             "time_relations": relations,
             "candidates": list(dict.fromkeys(candidates)), "times": times,
-            "volume": float(volume[1]) if volume else None,
-            "bag": bag_name, "capacity_reply": bool(volumes and not bag),
+            "volume": volume,
+            "bag": bag_name, "capacity_reply": capacity_mentioned and not bag,
             "message": message, "carried": carried,
             "size_reply": size_reply, "bag_policy": bool(bag_policy and not bag),
             "departure_times": departure_times, "invalid_time": invalid_time}
@@ -671,7 +737,7 @@ class Decision:
             limit = row["max_backpack_litres"]
             volume = self.request["volume"]
             if volume is None:
-                self.stop("clarify", f"{label} allows backpacks up to {limit} litres. How many litres is yours?",
+                self.stop("clarify", f"{label} allows backpacks up to {limit} litres. What is your backpack’s exact capacity in litres?",
                           sources, {**context, "pending_detail": "backpack_volume"})
             verdict = "Yes" if volume <= limit else "No"
             message = f"{verdict}. {label} allows backpacks up to {limit} litres."

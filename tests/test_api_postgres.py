@@ -441,3 +441,68 @@ class BrowserSessionContract(unittest.IsolatedAsyncioTestCase):
             unbound = await send("Mine holds 14 litres.")
             self.assertEqual(unbound["state"], "clarify")
             self.assertEqual(unbound["sources"], [])
+
+    async def test_capacity_requires_one_exact_measurement(self):
+        from httpx import ASGITransport, AsyncClient
+        from backstage.api import create_app
+
+        async with AsyncClient(transport=ASGITransport(app=create_app(SessionStore())),
+                               base_url="http://localhost:8000") as client:
+            async def send(question, previous=None):
+                response = await client.post("/api/chat", json={
+                    "message": question, "revision": previous["revision"] if previous else 0,
+                    "conversation": previous["conversation"] if previous else None,
+                    "turn_id": str(uuid4()),
+                })
+                self.assertEqual(response.status_code, 200, response.text)
+                return response.json()
+
+            for question in (
+                "Mine is about 15 litres.",
+                "Mine holds a minimum of 12 litres.",
+                "Mine holds between 12 and 18 litres.",
+                "Mine is 12 to 18 litres.",
+                "Mine holds no more than 15 litres.",
+                "Mine could be 12 or 15 litres.",
+                "Mine is 12 litres or 15 litres.",
+                "Mine is 15 litres, not 18.",
+                "Mine isn't 15 litres.",
+                "Mine is 1,015 litres.",
+                "Mine is 15,5 litres.",
+                "Mine holds 14..5 litres.",
+                "Mine is 1/2 litre.",
+                "Mine is - 15 litres.",
+                "Mine is ~15L.",
+                "Mine is ≤ 15 L.",
+                "Mine is 15 litres 2027 07 17.",
+                "Mine holds 0 litres.",
+                "Can I bring an approximately 15-litre backpack into Main Field?",
+            ):
+                with self.subTest(question=question):
+                    context = await send("What is the backpack limit at Main Field?")
+                    context = await send(question, context)
+                    self.assertEqual(context["state"], "clarify", context["message"])
+                    self.assertIn("exact capacity", context["message"])
+                    self.assertEqual([row["id"] for row in context["sources"]], ["V07"])
+            context = await send("What is the backpack limit at Main Field?")
+            for question, verdict in (
+                ("15 litres for mine.", "Yes."),
+                ("Mine holds 15.1 litres.", "No."),
+                ("It is 15 litres.", "Yes."),
+                ("Mine, 15 litres.", "Yes."),
+                ("Can I bring a 16-litre backpack to Main Field?", "No."),
+            ):
+                with self.subTest(question=question):
+                    context = await send(question, context)
+                    self.assertEqual(context["state"], "answer", context["message"])
+                    self.assertTrue(context["message"].startswith(verdict), context["message"])
+                    self.assertEqual([row["id"] for row in context["sources"]], ["V07"])
+
+            switched = await send("What about Glasshouse instead?", context)
+            reply = await send("15 litres for mine.", switched)
+            self.assertIn("Backpacks are prohibited at Glasshouse", reply["message"])
+            self.assertEqual([row["id"] for row in reply["sources"]], ["V06"])
+            entry = await send("Can I enter Glasshouse at 20:45?", reply)
+            self.assertEqual(entry["state"], "calculate")
+            self.assertTrue(entry["message"].startswith("Yes."))
+            self.assertEqual([row["id"] for row in entry["sources"]], ["V04"])

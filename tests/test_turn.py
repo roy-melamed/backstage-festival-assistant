@@ -360,3 +360,59 @@ class FixtureTurns(unittest.IsolatedAsyncioTestCase):
             result = await store.answer(question)
             self.assertEqual(result["state"], "clarify")
             self.assertEqual(result["sources"], [])
+
+    async def test_exact_bag_references_require_an_active_bag_topic(self):
+        store = FixtureStore()
+        context = (await store.answer("What is the backpack limit at Main Field?"))["_context"]
+        for question, verdict in (
+            ("What about a 16 litre one?", "No."),
+            ("Would a small 15 litre one be allowed here?", "Yes."),
+            ("Are compact 16 litre ones permitted there?", "No."),
+            ("Is it okay to bring a 15 litre one at Main Field?", "Yes."),
+            ("Here, is a regular 15 litre backpack allowed?", "Yes."),
+            ("Is mine 16 litres?", "clarify"),
+            ("Would an approximately 15 litre one be allowed here?", "clarify"),
+            ("What about a 14 to 16 litre one?", "clarify"),
+        ):
+            with self.subTest(question=question):
+                answer = await store.answer(question, context)
+                if verdict == "clarify":
+                    self.assertEqual(answer["state"], "clarify", answer["message"])
+                else:
+                    self.assertEqual(answer["state"], "answer", answer["message"])
+                    self.assertTrue(answer["message"].startswith(verdict), answer["message"])
+                self.assertEqual([row["id"] for row in answer["sources"]], ["V07"])
+
+        for initial in (None, {"day": "2027-07-17", "venue": "main-field"}):
+            answer = await store.answer("What about a 16 litre one here?", initial)
+            self.assertEqual(answer["state"], "clarify")
+            self.assertEqual(answer["sources"], [])
+        switched = await store.answer("What about Glasshouse instead?", context)
+        result = await store.answer("Would a 15 litre one be allowed there?", switched["_context"])
+        self.assertIn("Backpacks are prohibited at Glasshouse", result["message"])
+        self.assertEqual([row["id"] for row in result["sources"]], ["V06"])
+
+    async def test_transfer_roles_accept_set_end_and_entry_connectives(self):
+        store = FixtureStore()
+        for question, source_ids in (
+            ("Would I catch Glass Harbor after Neon Orchard’s performance is over?",
+             {"S01", "U03", "W05", "V04"}),
+            ("Once the set by Neon Orchard comes to an end, can I catch Glass Harbor?",
+             {"S01", "U03", "W05", "V04"}),
+            ("As soon as the performance of Neon Orchard is done, can I make it to Glass Harbor?",
+             {"S01", "U03", "W05", "V04"}),
+            ("Could I hear Neon Orchard finish and still catch Glass Harbor?",
+             {"S01", "U03", "W05", "V04"}),
+            ("When Neon Orchard finishes, can I still get in over at Glasshouse?",
+             {"S01", "W05", "V04"}),
+            ("Will they let me in over at Glasshouse once Neon Orchard’s show ends?",
+             {"S01", "W05", "V04"}),
+        ):
+            with self.subTest(question=question):
+                answer = await store.answer(question)
+                self.assertEqual(answer["state"], "calculate", answer["message"])
+                self.assertIn("20:52", answer["message"])
+                self.assertEqual({row["id"] for row in answer["sources"]}, source_ids)
+        unclear = await store.answer("Can I catch Glass Harbor before Neon Orchard’s performance is over?")
+        self.assertEqual(unclear["state"], "clarify")
+        self.assertEqual(unclear["sources"], [])
