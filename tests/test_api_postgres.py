@@ -6,7 +6,9 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from test_turn import CASES, RAW
+from backstage.providers import OfflineEmbeddings
+
+from test_turn import CASES, RAW, FixtureStore
 
 
 @unittest.skipUnless(os.environ.get("BACKSTAGE_DB_TEST") == "1", "requires isolated local pgvector")
@@ -14,7 +16,6 @@ class PostgresAPI(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         import psycopg
-        from backstage.providers import OfflineEmbeddings
         from backstage.storage import ingest
 
         cls.dsn = os.environ["DATABASE_URL"]
@@ -129,38 +130,37 @@ class PostgresAPI(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private database details", response.text)
 
 
+class SessionStore(FixtureStore):
+    def __init__(self, raw=RAW):
+        super().__init__(raw)
+        self.sessions = {}
+
+    async def snapshot(self, deadline):
+        return {**self.metadata, "model": OfflineEmbeddings.model}
+
+    async def rank(self, *args, **kwargs):
+        return []
+
+    async def reserve(self, *args):
+        return True
+
+    async def new_session(self, sid, deadline):
+        self.sessions[sid] = (0, {})
+
+    async def session(self, sid, deadline):
+        return self.sessions.get(sid)
+
+    async def commit_turn(self, sid, revision, turn_id, context, rate, deadline):
+        if self.sessions[sid][0] != revision:
+            return False
+        self.sessions[sid] = (revision + 1, {**context, "_rate": rate})
+        return True
+
+
 class BrowserSessionContract(unittest.IsolatedAsyncioTestCase):
     async def test_loopback_follow_up_and_stale_transcript(self):
         from httpx import ASGITransport, AsyncClient
         from backstage.api import create_app
-        from backstage.providers import OfflineEmbeddings
-        from test_turn import FixtureStore
-
-        class SessionStore(FixtureStore):
-            def __init__(self):
-                super().__init__()
-                self.sessions = {}
-
-            async def snapshot(self, deadline):
-                return {**self.metadata, "model": OfflineEmbeddings.model}
-
-            async def rank(self, *args, **kwargs):
-                return []
-
-            async def reserve(self, *args):
-                return True
-
-            async def new_session(self, sid, deadline):
-                self.sessions[sid] = (0, {})
-
-            async def session(self, sid, deadline):
-                return self.sessions.get(sid)
-
-            async def commit_turn(self, sid, revision, turn_id, context, rate, deadline):
-                if self.sessions[sid][0] != revision:
-                    return False
-                self.sessions[sid] = (revision + 1, {**context, "_rate": rate})
-                return True
 
         async with AsyncClient(transport=ASGITransport(app=create_app(SessionStore())),
                                base_url="http://localhost:8000") as client:
@@ -186,3 +186,91 @@ class BrowserSessionContract(unittest.IsolatedAsyncioTestCase):
             stale_transcript = await send("What about my backpack?", first["revision"], first["conversation"])
             self.assertEqual(stale_transcript.status_code, 409)
             self.assertIn("stale", stale_transcript.json()["message"])
+
+    async def test_synthetic_dates_transfers_entry_and_bag_followups(self):
+        from httpx import ASGITransport, AsyncClient
+        from backstage.api import create_app
+
+        fixture = json.loads(RAW)
+        fixture["records"].extend([
+            {"id": "S20", "kind": "set", "day": "2027-07-18", "act_id": "neon-orchard",
+             "artist": "Neon Orchard", "venue": "Dune Stage", "start": "18:00", "end": "18:30",
+             "text": "Neon Orchard plays at Dune Stage from 18:00 to 18:30.",
+             "published_at": "2027-07-16T10:00:00+01:00"},
+            {"id": "W20", "kind": "walk", "origin": "Jetty", "venue": "Glasshouse", "minutes": 5,
+             "text": "The walk from Jetty to Glasshouse takes 5 minutes.",
+             "published_at": "2027-07-16T10:00:00+01:00"},
+            {"id": "W21", "kind": "walk", "origin": "Glasshouse", "venue": "Main Field", "minutes": 2,
+             "text": "The walk from Glasshouse to Main Field takes 2 minutes.",
+             "published_at": "2027-07-16T10:00:00+01:00"},
+        ])
+        store = SessionStore(json.dumps(fixture).encode())
+        async with AsyncClient(transport=ASGITransport(app=create_app(store)),
+                               base_url="http://localhost:8000") as client:
+            async def send(question, previous=None):
+                response = await client.post("/api/chat", json={
+                    "message": question, "revision": previous["revision"] if previous else 0,
+                    "conversation": previous["conversation"] if previous else None,
+                    "turn_id": str(uuid4()),
+                })
+                self.assertEqual(response.status_code, 200, response.text)
+                return response.json()
+
+            sunday = await send("When does Neon Orchard play on Sunday?")
+            self.assertEqual([row["id"] for row in sunday["sources"]], ["S20"])
+            missing = await send("When does Neon Orchard play on Monday?", sunday)
+            self.assertEqual(missing["state"], "unknown")
+            self.assertIn("2027-07-19", missing["message"])
+            self.assertEqual(missing["sources"], [])
+            missing_on_saturday = await send("When do Glass Harbor DJs play on Sunday?")
+            self.assertEqual(missing_on_saturday["state"], "unknown")
+            self.assertEqual(missing_on_saturday["sources"], [])
+
+            transfer = await send("If I leave Neon Orchard at 8:34 pm can I still catch Glass Harbor?")
+            self.assertEqual(transfer["state"], "calculate")
+            self.assertIn("20:46", transfer["message"])
+            self.assertIn("1 minute late", transfer["message"])
+            self.assertIn({"time": "20:34", "label": "Your departure", "sources": []}, transfer["timeline"])
+            venues = await send("If I leave Jetty at 8:41 p.m. can I get into Glasshouse?")
+            self.assertIn("1 minute late", venues["message"])
+            self.assertCountEqual([row["id"] for row in venues["sources"]], ["W20", "V04"])
+            no_route = await send("If I leave Main Field at 20:34 can I get into Glasshouse?")
+            self.assertEqual(no_route["state"], "unknown")
+            self.assertIn("can’t determine whether you’ll make last entry", no_route["message"])
+            self.assertEqual(no_route["timeline"], [])
+            self.assertEqual(no_route["sources"], [])
+            ambiguous_departure = await send(
+                "Can I leave Neon Orchard and arrive at Glass Harbor at 8:46 pm?")
+            self.assertEqual(ambiguous_departure["state"], "clarify")
+            self.assertEqual(ambiguous_departure["sources"], [])
+
+            at_cutoff = await send("Will they let me in at Glasshouse at quarter to 9 pm?")
+            self.assertIn("Yes. Glasshouse admits arrivals through 20:45", at_cutoff["message"])
+            too_late = await send("Can I still get into Glasshouse at 8.46 tonight?")
+            self.assertIn("1 minute after last entry", too_late["message"])
+            last_entry = await send("When do the doors close at Glasshouse?")
+            self.assertIn("20:45, inclusive", last_entry["message"])
+            not_sure = await send("Will they let me in at Glasshouse at quarter to nine?")
+            self.assertEqual(not_sure["state"], "clarify")
+
+            first = await send("Can I bring my backpack to Glasshouse?")
+            switched = await send("What about Main Field instead?", first)
+            self.assertEqual([row["id"] for row in switched["sources"]], ["V07"])
+            size = await send("12L", switched)
+            self.assertTrue(size["message"].startswith("Yes. Main Field"))
+            self.assertEqual([row["id"] for row in size["sources"]], ["V07"])
+            back = await send("Can I enter Glasshouse at 20:45?", size)
+            prohibited = await send("What about 11 litres?", back)
+            self.assertIn("Backpacks are prohibited at Glasshouse", prohibited["message"])
+            unknown_cutoff = await send("When do the doors close at Main Field?", prohibited)
+            self.assertEqual(unknown_cutoff["state"], "unknown")
+            switched_size = await send("12 litres", unknown_cutoff)
+            self.assertTrue(switched_size["message"].startswith("Yes. Main Field"))
+            self.assertEqual([row["id"] for row in switched_size["sources"]], ["V07"])
+            no_policy = await send("What can I carry into Jetty?")
+            self.assertEqual(no_policy["state"], "unknown")
+            self.assertIn("bag rules at Jetty", no_policy["message"])
+            self.assertEqual(no_policy["sources"], [])
+            purse = await send("Are purses allowed at Jetty?")
+            self.assertEqual(purse["state"], "unknown")
+            self.assertEqual(purse["sources"], [])

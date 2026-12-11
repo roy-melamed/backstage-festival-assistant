@@ -18,36 +18,114 @@ def matches(text, names):
     return list(dict.fromkeys(identity for _, _, identity in selected))
 
 
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+DEPARTURE = re.compile(r"\b(?:leave|leaving|depart(?:ing|ure)?|head (?:out|from|over)|set off)\b")
+CLOCK = re.compile(
+    r"(?<![\w:])(?P<hour>\d{1,2})(?:(?P<separator>[:.])(?P<minute>\d{2}))?"
+    r"\s*(?P<period>[ap]\.?m\.?|in the (?:morning|afternoon|evening)|at night|tonight)?(?![\w:])",
+    re.I,
+)
+
+
+def requested_day(message, text, snapshot, context):
+    anchor = date.fromisoformat(snapshot["day"])
+    hints = set()
+    for match in re.finditer(r"\b\d{4}-\d{2}-\d{2}\b", message):
+        hints.add(date.fromisoformat(match[0]))
+    for match in re.finditer(r"\b(today|tomorrow|yesterday)\b", text):
+        hints.add(anchor + timedelta(days={"today": 0, "tomorrow": 1, "yesterday": -1}[match[0]]))
+    for match in re.finditer(r"\b(?:(next|last|this) )?(" + "|".join(WEEKDAYS) + r")s?\b", text):
+        offset = (WEEKDAYS.index(match[2]) - anchor.weekday()) % 7
+        if match[1] == "last":
+            offset -= 7
+        elif match[1] == "next" and offset == 0:
+            offset = 7
+        hints.add(anchor + timedelta(days=offset))
+    if len(hints) > 1:
+        raise ValueError("Conflicting dates")
+    return next(iter(hints)).isoformat() if hints else context.get("day", snapshot["day"])
+
+
+def clock_mentions(message):
+    times = []
+    invalid = False
+    relative_times = list(re.finditer(
+        r"\b(quarter to|quarter past|half past) "
+        r"(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|1[0-2]|[1-9])"
+        r"(?:\s*([ap]\.?m\.?|in the (?:morning|afternoon|evening)|at night|tonight))?\b",
+        message, re.I,
+    ))
+    for match in CLOCK.finditer(message):
+        if any(relative.start() <= match.start() < relative.end() for relative in relative_times):
+            continue
+        hour = int(match["hour"])
+        minute = int(match["minute"] or 0)
+        period = re.sub(r"[. ]", "", (match["period"] or "").lower())
+        if not period and match["separator"] != ":":
+            continue
+        if minute > 59 or hour > (12 if period else 23) or (period and hour == 0):
+            invalid = True
+            continue
+        if period:
+            hour = hour % 12 + 12 * (period not in {"am", "inthemorning"})
+        times.append((match.start(), f"{hour:02}:{minute:02}"))
+    for match in relative_times:
+        if not match[3]:
+            invalid = True
+            continue
+        words = "twelve one two three four five six seven eight nine ten eleven".split()
+        hour = (int(match[2]) % 12) if match[2].isdigit() else words.index(match[2].lower())
+        period = re.sub(r"[. ]", "", match[3].lower())
+        hour += 12 if period not in {"am", "inthemorning"} else 0
+        delta = {"quarter to": -15, "quarter past": 15, "half past": 30}[match[1].lower()]
+        hour, minute = divmod((hour * 60 + delta) % 1440, 60)
+        times.append((match.start(), f"{hour:02}:{minute:02}"))
+    for match in re.finditer(r"\b(noon|midnight)\b", message, re.I):
+        times.append((match.start(), "12:00" if match[0].lower() == "noon" else "00:00"))
+    return sorted(times), invalid
+
+
 def resolve(message, snapshot, context):
     text = normalize(message)
-    requested_days = re.findall(r"\b\d{4}-\d{2}-\d{2}\b", message)
-    parsed_day = date.fromisoformat(snapshot["day"])
-    if requested_days:
-        try:
-            parsed_day = date.fromisoformat(requested_days[0])
-        except ValueError:
-            return {"error": "Which festival date do you mean?"}
-    elif "tomorrow" in text.split():
-        parsed_day += timedelta(days=1)
-    elif "yesterday" in text.split():
-        parsed_day -= timedelta(days=1)
-    elif "today" not in text.split() and context.get("day"):
-        parsed_day = date.fromisoformat(context["day"])
-    day = parsed_day.isoformat()
+    try:
+        day = requested_day(message, text, snapshot, context)
+    except (ValueError, OverflowError):
+        return {"error": "Which festival date do you mean?"}
     carried = context if context.get("day") == day else {}
     acts = matches(text, snapshot["acts"])
     venues = matches(text, snapshot["venues"])
-    times = re.findall(r"(?<!\d)(?:[01]\d|2[0-3]):[0-5]\d(?!\d)", message)
+    mentions, invalid_time = clock_mentions(message)
+    times = [value for _, value in mentions]
+    departure = DEPARTURE.search(message.lower())
+    departure_times = []
+    if departure:
+        for position, value in mentions:
+            if position < departure.end():
+                continue
+            between = normalize(message[departure.end():position])
+            if re.search(r"\b(?:arriv\w*|reach|get into|last entry|cut ?off|starts?)\b", between):
+                break
+            if re.search(r"\b(?:after|before|around|about|roughly|approximately)$", between):
+                invalid_time = True
+            departure_times.append(value)
     volume = re.search(r"(?<![\d.-])(\d{1,5}(?:\.\d{1,3})?)\s*[- ]?\s*(?:lit(?:re|er)s?|l)\b",
                        message.casefold())
-    bag = re.search(r"\b(back\s?packs?|rucksacks?|bags?|a[34])\b", text)
-    if bag:
+    bag = re.search(r"\b(back\s?packs?|rucksacks?|bags?|handbags?|purses?|totes?|a[34])\b", text)
+    bag_policy = re.search(r"\b(?:what (?:can i|i can|may i) (?:bring|carry|take)"
+                           r"|what (?:items|belongings) (?:are allowed|can i bring)"
+                           r"|(?:bring|carry|take) (?:my |our )?(?:stuff|belongings|personal items)"
+                           r"|hand luggage|baggage|personal items|carry in(?:to)?|bring belongings)\b", text)
+    if bag or bag_policy:
         kind = "bags"
-    elif len(acts) >= 2 and re.search(r"\b(stay|make|reach|get|walk|catch|transfer|end)\b", text):
+    elif len(acts) >= 2 and re.search(r"\b(stay|make|reach|get|walk|catch|transfer|end|leave|depart|admitted)\b", text):
+        kind = "transfer"
+    elif len(venues) == 2 and (departure or re.search(
+            r"\b(make it|get in|last entry|cut off|cutoff|admitted|before doors|still enter)\b", text)):
         kind = "transfer"
     elif len(venues) == 2 and re.search(r"\b(walk|walking|transfer)\b", text):
         kind = "walk"
-    elif re.search(r"\b(enter|entry|admission|arrive|cutoff|get in)\b", text):
+    elif re.search(r"\b(enter|entry|admission|admitted|arriv(?:e|al|ing)|cut ?off|get in(?:to)?"
+                   r"|let (?:me|us|people) in|doors? (?:clos(?:e|es|ing)|shut)|last chance to get in|too late)\b", text):
         kind = "entry"
     elif acts or re.search(r"\b(playing|play|set|starts?|ends?|schedule|moved|on stage)\b", text):
         kind = "set"
@@ -75,7 +153,16 @@ def resolve(message, snapshot, context):
             selections = [act for act in option_ids if text in normalize(snapshot["acts"][act]).split()]
             if len(selections) == 1:
                 acts, candidates = selections, []
-    if kind is None and carried.get("pending_detail") == "backpack_volume" and volume:
+    volume_only = volume and normalize(message[:volume.start()]) in {
+        "", "what about", "how about", "it is", "it s", "mine is", "just", "about",
+    } and not normalize(message[volume.end():])
+    volume_reply = bool(kind is None and volume and (
+        carried.get("pending_detail") == "backpack_volume"
+        or (volume_only and (carried.get("venue") or carried.get("act")))
+    ))
+    venue_switch = bool(kind is None and len(venues) == 1 and carried.get("bag_topic")
+                        and re.search(r"^(?:(?:and|what about|how about|at|instead) )", text))
+    if volume_reply or venue_switch:
         kind = "bags"
     pending_size = carried.get("pending_detail") == "hand_carried_size"
     size_reply = None
@@ -98,8 +185,10 @@ def resolve(message, snapshot, context):
     return {"day": day, "kind": kind, "acts": acts, "venues": venues,
             "candidates": list(dict.fromkeys(candidates)), "times": times,
             "volume": float(volume[1]) if volume else None,
-            "bag": bag[0] if bag else "", "message": message, "carried": carried,
-            "size_reply": size_reply}
+            "bag": bag[0] if bag else ("backpack" if volume_reply else carried["bag_topic"] if venue_switch else ""),
+            "message": message, "carried": carried,
+            "size_reply": size_reply, "bag_policy": bool(bag_policy and not bag),
+            "departure_times": departure_times, "invalid_time": invalid_time}
 
 
 def display(value, day):
@@ -244,9 +333,9 @@ class Decision:
                 self.stop("unknown", f"The current records don’t establish a matching set on {self.day}.")
             acts = active
         if kind == "transfer":
-            if len(acts) != 2:
-                self.stop("clarify", "Which two sets are you trying to get between?")
-            return await self.transfer(acts)
+            if len(acts) != 2 and (acts or len(venues) != 2):
+                self.stop("clarify", "Which two sets or venues are you trying to get between?")
+            return await self.transfer(acts, venues)
         if kind == "set":
             if len(acts) != 1:
                 self.stop("clarify", "Which act’s schedule would you like to check?")
@@ -288,14 +377,29 @@ class Decision:
             self.stop("clarify", "Which venue do you mean?")
         label = self.snapshot["venues"][venue]
         if kind == "bags":
-            rule = self.one(await self.exact("bags", venue=venue),
-                            ("backpacks", "max_backpack_litres", "hand_carried_a4"), f"bag rules at {label}")
+            if req["bag"] in {"backpack", "backpacks", "back pack", "back packs", "rucksack", "rucksacks"}:
+                context["bag_topic"] = "backpack"
+            rules = await self.exact("bags", venue=venue)
+            if not rules:
+                self.stop("unknown", f"The current records don’t establish bag rules at {label}.", context=context)
+            rule = self.one(rules, ("backpacks", "max_backpack_litres", "hand_carried_a4"), f"bag rules at {label}")
+            if req["bag_policy"]:
+                if not rule["backpacks"]:
+                    summary = f"Backpacks are prohibited at {label}."
+                    if rule["hand_carried_a4"]:
+                        summary += " Small hand-carried bags up to A4 size are permitted."
+                else:
+                    summary = f'{label} allows backpacks up to {rule["max_backpack_litres"]} litres.'
+                return self.result("answer", summary, [*provenance, rule], context)
             return self.bags(rule, provenance, context)
-        gate = await self.gate(venue)
+        gate = await self.gate(venue, context=context)
         cutoff = gate["last_entry"]
         times = req["times"]
-        if len(times) > 1:
-            self.stop("clarify", "What time do you expect to arrive?")
+        ambiguous_clock = re.search(
+            r"\b(?:at|by|after|before|around|past|to) (?:[0-9]{1,2}|one|two|three|four|five|six"
+            r"|seven|eight|nine|ten|eleven|twelve)\b", normalize(req["message"]))
+        if req["invalid_time"] or len(times) > 1 or (not times and ambiguous_clock):
+            self.stop("clarify", "What time do you expect to arrive? Include AM or PM if needed.")
         if not times:
             return self.result("answer", f"Last entry at {label} is {cutoff}, inclusive.",
                                [*provenance, gate], context)
@@ -318,42 +422,84 @@ class Decision:
                         ("minutes",), f'a walk from {self.snapshot["venues"][origin]} '
                         f'to {self.snapshot["venues"][venue]}')
 
-    async def gate(self, venue):
-        return self.one(await self.exact("entry", venue=venue), ("last_entry", "inclusive"),
-                        f'last entry at {self.snapshot["venues"][venue]}')
+    async def gate(self, venue, *, context=None):
+        records = await self.exact("entry", venue=venue)
+        label = self.snapshot["venues"][venue]
+        if not records:
+            self.stop("unknown", f"The current records don’t establish last entry at {label}.", context=context)
+        return self.one(records, ("last_entry", "inclusive"), f"last entry at {label}")
 
-    async def transfer(self, acts):
-        first = await self.set_for(acts[0])
-        second = await self.set_for(acts[1])
-        route = await self.route(first["venue_id"], second["venue_id"])
-        gate = await self.gate(second["venue_id"])
-        end = instant(first["end_at"])
+    async def transfer(self, acts, venues):
+        req = self.request
+        explicit = req["departure_times"]
+        if req["invalid_time"] or len(explicit) > 1 or (req["times"] and not explicit):
+            self.stop("clarify", "What time would you leave? Include AM or PM if needed.")
+        if not explicit and (not acts or DEPARTURE.search(req["message"].lower())):
+            self.stop("clarify", "What time would you leave? Include AM or PM if needed.")
+        if acts:
+            first = await self.set_for(acts[0])
+            second = await self.set_for(acts[1])
+            origin, venue = first["venue_id"], second["venue_id"]
+            sets = [first, second]
+            context = self.destination(second)
+        else:
+            origin, venue = venues
+            sets = []
+            context = {"day": self.day, "venue": venue}
+
+        routes = await self.exact("walk", venue=venue, origin=origin)
+        if not routes:
+            start_name, end_name = (self.snapshot["venues"][key] for key in (origin, venue))
+            self.stop("unknown", f"I can’t determine whether you’ll make last entry. The current records "
+                      f"don’t establish the walking time from {start_name} to {end_name}.", context=context)
+        route = self.one(routes, ("minutes",), "the walking time for that direction")
+        gate = await self.gate(venue)
+        departure = self.transfer_departure(sets)
         cutoff = clock(self.day, gate["last_entry"], self.snapshot["timezone"])
-        arrival, latest, late = transfer_times(end, cutoff, route["minutes"])
-        end_str, arrival_str, cutoff_str, latest_str = map(self.display, (end, arrival, cutoff, latest))
-        start_at = instant(second["start_at"])
-        start = self.display(start_at)
+        arrival, latest, late = transfer_times(departure, cutoff, route["minutes"])
         verdict = (f"No. You’d be {late} minute{'s' if late != 1 else ''} late."
                    if late else "Yes, using the listed walk time.")
+        sets_message = ""
+        history = []
+        if sets:
+            first, second = sets
+            end = self.display(instant(first["end_at"]))
+            start = self.display(instant(second["start_at"]))
+            sets_message = (f'{first["artist"]} ends at {first["venue"]} at {end}. '
+                            f'{second["artist"]} now starts at {second["venue"]} at {start}. ')
+            history = await self.db.history(self.snapshot, second, self.deadline)
+        stated = f"If you leave at {self.display(departure)}, the" if explicit else "The"
         message = (
-            f'{verdict} {first["artist"]} ends at {first["venue"]} at {end_str}. '
-            f'{second["artist"]} now starts at {second["venue"]} at {start}. '
-            f'The {route["minutes"]}-minute walk gets you there at {arrival_str}. '
-            f'Last entry is {cutoff_str}, inclusive. Leave by {latest_str} using the listed '
-            'walk time and allow extra time for crowds.'
+            f'{verdict} {sets_message}{stated} {route["minutes"]}-minute walk gets you '
+            f'to {gate["venue"]} at {self.display(arrival)}. Last entry is {self.display(cutoff)}, inclusive. '
+            f'Leave by {self.display(latest)} using the listed walk time and allow extra time for crowds.'
         )
-        timeline = sorted([
-            (latest, "Latest departure", [route, gate]),
-            (end, "First set ends", [first]),
-            (cutoff, "Last entry", [gate]),
-            (arrival, "Arrival after the walk", [first, route]),
-            (start_at, "Next set starts", [second]),
-        ], key=lambda event: event[0].timestamp())
-        history = await self.db.history(self.snapshot, second, self.deadline)
-        return self.result("calculate", message, [first, second, route, gate], self.destination(second),
-                           [{"time": self.display(at), "label": label,
-                             "sources": [row["id"] for row in rows]} for at, label, rows in timeline],
-                           history)
+        timeline = self.transfer_timeline(sets, route, gate, departure, cutoff, arrival, latest)
+        return self.result("calculate", message, [*sets, route, gate], context, timeline, history)
+
+    def transfer_departure(self, sets):
+        explicit = self.request["departure_times"]
+        if explicit:
+            return clock(self.day, explicit[0], self.snapshot["timezone"])
+        return instant(sets[0]["end_at"])
+
+    def transfer_timeline(self, sets, route, gate, departure, cutoff, arrival, latest):
+        explicit = bool(self.request["departure_times"])
+        events = [
+            (latest, "Latest departure", [route["id"], gate["id"]]),
+            (cutoff, "Last entry", [gate["id"]]),
+            (arrival, "Arrival after the walk", [route["id"]] if explicit else [sets[0]["id"], route["id"]]),
+        ]
+        if explicit:
+            events.append((departure, "Your departure", []))
+        if sets:
+            first, second = sets
+            events.extend([
+                (instant(first["end_at"]), "First set ends", [first["id"]]),
+                (instant(second["start_at"]), "Next set starts", [second["id"]]),
+            ])
+        events.sort(key=lambda event: event[0].timestamp())
+        return [{"time": self.display(at), "label": label, "sources": ids} for at, label, ids in events]
 
     def bags(self, row, provenance, context):
         label = row["venue"]
@@ -361,7 +507,9 @@ class Decision:
         allowance = " Small hand-carried bags up to A4 size are permitted." if row["hand_carried_a4"] else ""
         bag = self.request["bag"]
         size_reply = self.request["size_reply"]
-        if size_reply is not None or bag in {"bag", "bags", "a4", "a3"}:
+        if size_reply is not None or bag in {
+            "bag", "bags", "handbag", "handbags", "purse", "purses", "tote", "totes", "a4", "a3",
+        }:
             if not allowance:
                 self.stop("unknown", f"The current records don’t establish a hand-carried bag allowance at {label}.")
             size = size_reply or a4_size(self.request["message"])
@@ -388,25 +536,22 @@ class Decision:
     def valid_timeline(self, timeline, sources):
         if not timeline:
             return True
-        if [row["kind"] for row in sources] != ["set", "set", "walk", "entry"]:
+        if [row["kind"] for row in sources] not in (["set", "set", "walk", "entry"], ["walk", "entry"]):
             return False
-        first, second, walk, gate = sources
-        if (walk["origin_id"] != first["venue_id"] or walk["venue_id"] != second["venue_id"]
-                or gate["venue_id"] != second["venue_id"]):
+        *sets, walk, gate = sources
+        if gate["venue_id"] != walk["venue_id"]:
             return False
-        end = instant(first["end_at"])
+        if sets:
+            first, second = sets
+            if (walk["origin_id"] != first["venue_id"] or walk["venue_id"] != second["venue_id"]):
+                return False
+        elif (not self.request["departure_times"]
+              or self.request["venues"] != [walk["origin_id"], walk["venue_id"]]):
+            return False
         cutoff = clock(self.day, gate["last_entry"], self.snapshot["timezone"])
-        arrival, latest, _ = transfer_times(end, cutoff, walk["minutes"])
-        expected = {
-            "Latest departure": (self.display(latest), [walk["id"], gate["id"]]),
-            "First set ends": (self.display(end), [first["id"]]),
-            "Last entry": (self.display(cutoff), [gate["id"]]),
-            "Arrival after the walk": (self.display(arrival), [first["id"], walk["id"]]),
-            "Next set starts": (self.display(instant(second["start_at"])), [second["id"]]),
-        }
-        return len(timeline) == len(expected) and {
-            event["label"]: (event["time"], event["sources"]) for event in timeline
-        } == expected
+        departure = self.transfer_departure(sets)
+        arrival, latest, _ = transfer_times(departure, cutoff, walk["minutes"])
+        return timeline == self.transfer_timeline(sets, walk, gate, departure, cutoff, arrival, latest)
 
     def validate(self, result):
         sources = result.pop("_sources")
