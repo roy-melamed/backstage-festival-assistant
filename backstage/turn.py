@@ -3,7 +3,7 @@ import re
 from datetime import date, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from .corpus import bag_claims, clock, entry_policy_supported, instant, normalize
+from .corpus import bag_claims, clock, entry_policy_supported, instant, normalize, walk_evidence_supported
 
 
 def matches(text, names):
@@ -116,6 +116,9 @@ def a4_size(message):
     if re.search(r"\b(?:not|unsure|uncertain|maybe|might|possibly|approximately|about|around|roughly) (?:an? )?a4\b"
                  r"|\b(?:unsure|uncertain|maybe|might|possibly|not sure|don t know)\b.*\ba4\b", text):
         return None
+    if re.search(r"\btoo (?:wide|long|tall|large|big|deep|thick)\b"
+                 r"|\b(?:does not|doesn t|will not|won t) fit\b", text):
+        return None
     comparison = re.search(r"\b((?:no |not )?)(larger|bigger|wider|taller|longer|smaller) than a4\b", text)
     if comparison:
         if comparison[2] == "smaller":
@@ -188,6 +191,12 @@ class Decision:
             if kind == "entry" and (row["venue"] != self.snapshot["venues"].get(row["venue_id"])
                                     or row.get("inclusive") is not True or not entry_policy_supported(row)):
                 self.stop("unavailable", "I couldn’t verify the supporting entry policy.")
+            if kind == "walk":
+                venues = self.snapshot["venues"]
+                if (row["origin"] != venues.get(row["origin_id"])
+                        or row["venue"] != venues.get(row["venue_id"])
+                        or not walk_evidence_supported(row)):
+                    self.stop("unavailable", "I couldn’t verify the supporting walking route.")
             self.rows[row["id"]] = row
         return sorted(rows, key=lambda row: (self.rank.get(row["id"], 999), row["id"]))
 

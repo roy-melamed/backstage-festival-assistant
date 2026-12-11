@@ -250,3 +250,35 @@ class FixtureTurns(unittest.IsolatedAsyncioTestCase):
             answer = await store.answer(message, question["_context"])
             self.assertNotIn("V06", [row["id"] for row in answer["sources"]])
             self.assertFalse(answer["message"].startswith("Yes"))
+
+    async def test_walk_extract_must_support_directed_route_and_duration(self):
+        for text in (
+            "The walk from Dune Stage to Main Field takes 12 minutes. Allow extra time for crowds.",
+            "The walk from Glasshouse to Dune Stage takes 12 minutes. Allow extra time for crowds.",
+            "The walk from Dune Stage to Glasshouse takes 13 minutes. Allow extra time for crowds.",
+            "The walk from Dune Stage to Glasshouse takes 12 minutes or more.",
+        ):
+            with self.subTest(text=text):
+                fixture = json.loads(RAW)
+                next(row for row in fixture["records"] if row["id"] == "W05")["text"] = text
+                with self.assertRaisesRegex(ValueError, "Unverified walking route"):
+                    prepare(json.dumps(fixture).encode())
+
+                store = FixtureStore()
+                next(row for row in store.rows if row["id"] == "W05")["text"] = text
+                for question in (CASES[0]["turns"][0], "How long is the walk from Dune Stage to Glasshouse?"):
+                    result = await store.answer(question)
+                    self.assertEqual(result["state"], "unavailable")
+                    self.assertEqual(result["sources"], [])
+                    self.assertEqual(result["timeline"], [])
+                    self.assertNotIn("12 minutes", result["message"])
+
+    async def test_a4_label_with_conflicting_dimension_requires_clarification(self):
+        store = FixtureStore()
+        for description in ("A4 bag that is too wide", "A4 bag that’s too deep",
+                            "A4 bag that doesn’t fit", "A4 bag that is too long"):
+            with self.subTest(description=description):
+                result = await store.answer(f"Can I bring an {description} into Glasshouse?")
+                self.assertEqual(result["state"], "clarify")
+                self.assertIn("no larger than A4", result["message"])
+                self.assertEqual([row["id"] for row in result["sources"]], ["V06"])

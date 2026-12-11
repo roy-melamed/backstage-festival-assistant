@@ -54,6 +54,17 @@ def entry_policy_supported(row):
             and normalize(extract) in {normalize(sentence), normalize(sentence + ". No admission after that time.")})
 
 
+def walk_evidence_supported(row):
+    """Validate the directed route and duration in the displayed extract."""
+    minutes = row["minutes"]
+    if type(minutes) is not int or not 0 < minutes <= 180:
+        return False
+    unit = "minute" if minutes == 1 else "minutes"
+    route = f'The walk from {row["origin"]} to {row["venue"]} takes {minutes} {unit}'
+    return re.fullmatch(re.escape(route) + r"(?:\. Allow extra time for crowds)?\.?",
+                        row["text"][:360].strip(), flags=re.IGNORECASE) is not None
+
+
 def prepare(raw):
     data = json.loads(raw)
     zone = data["timezone"]
@@ -97,9 +108,8 @@ def prepare(raw):
             row["inclusive"] = True
         elif kind == "walk":
             row["origin_id"] = slug(row["origin"])
-            if (type(row["minutes"]) is not int or not 0 < row["minutes"] <= 180
-                    or not re.search(rf'(?<!\d){row["minutes"]} minutes?\b', source_text)):
-                raise ValueError("Invalid route duration")
+            if not walk_evidence_supported(row):
+                raise ValueError("Unverified walking route or duration")
         elif kind == "bags":
             backpacks, limit, a4 = bag_claims(row)
             if (row["backpacks"] is not backpacks or row.get("max_backpack_litres") != limit
