@@ -22,7 +22,7 @@ def matches(text, names):
     return list(dict.fromkeys(identity for _, _, identity in named_spans(text, names)))
 
 
-def directed_endpoints(text, names):
+def directed_endpoints(text, names, *, sets=False):
     roles: dict[str, set[str]] = {"origin": set(), "destination": set()}
     previous_end = 0
     for start, end, identity in named_spans(text, names):
@@ -31,6 +31,11 @@ def directed_endpoints(text, names):
             return []
         if re.search(r"\b(?:from|leave|leaving|depart(?:ing)?(?: from)?|set off from"
                      r"|stay(?:ing)? (?:to|until) (?:the )?end of) (?:the )?$", prefix):
+            roles["origin"].add(identity)
+        if (sets and re.match(r" (?:s set )?(?:ends|finishes|wraps up|has (?:ended|finished))\b", text[end:])
+                and (not prefix or re.search(
+                    r"\b(?:after|once|when|(?:stay(?:ing)?|wait(?:ing)?) (?:there )?until) $", prefix
+                ))):
             roles["origin"].add(identity)
         if re.search(r"\b(?:to|into|enter(?:ing)?|reach|catch|make(?: it to)?"
                      r"|arrive at|get in at|last entry (?:at|for)) (?:the )?$", prefix):
@@ -236,7 +241,7 @@ def resolve(message, snapshot, context):
     direction = []
     if kind in {"transfer", "walk"}:
         if kind == "transfer" and len(acts) == 2:
-            direction = directed_endpoints(text, {act: snapshot["acts"][act] for act in acts})
+            direction = directed_endpoints(text, {act: snapshot["acts"][act] for act in acts}, sets=True)
         elif not acts or kind == "walk":
             direction = directed_endpoints(text, {venue: snapshot["venues"][venue] for venue in venues})
     return {"day": day, "kind": kind, "acts": acts, "venues": venues, "direction": direction,

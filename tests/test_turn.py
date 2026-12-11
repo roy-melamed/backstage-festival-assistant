@@ -282,3 +282,32 @@ class FixtureTurns(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["state"], "clarify")
                 self.assertIn("no larger than A4", result["message"])
                 self.assertEqual([row["id"] for row in result["sources"]], ["V06"])
+
+    async def test_set_end_verb_binds_origin_in_either_mention_order(self):
+        store = FixtureStore()
+        for question in (
+            "Can I stay until Neon Orchard ends and still catch Glass Harbor?",
+            "If I wait until Neon Orchard finishes, will I make Glass Harbor?",
+            "Can I make Glass Harbor if I stay until Neon Orchard finishes?",
+            "Can I catch Glass Harbor once Neon Orchard wraps up?",
+            "After Neon Orchard finishes, can I still get into Glass Harbor?",
+            "Neon Orchard ends, then can I catch Glass Harbor?",
+            "Can I catch Glass Harbor after Neon Orchard’s set ends?",
+        ):
+            with self.subTest(question=question):
+                result = await store.answer(question)
+                self.assertEqual(result["state"], "calculate")
+                self.assertIn("20:52", result["message"])
+                self.assertIn("7 minutes late", result["message"])
+                self.assertCountEqual([row["id"] for row in result["sources"]], ["S01", "U03", "W05", "V04"])
+
+        for question in (
+            "Can I catch Glass Harbor before Neon Orchard finishes?",
+            "Can I catch Glass Harbor until Neon Orchard ends?",
+            "Can I stay until Neon Orchard or Glass Harbor finishes and still catch Glass Harbor?",
+        ):
+            with self.subTest(question=question):
+                result = await store.answer(question)
+                self.assertEqual(result["state"], "clarify")
+                self.assertEqual(result["sources"], [])
+                self.assertEqual(result["timeline"], [])
