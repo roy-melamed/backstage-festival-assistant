@@ -1,0 +1,320 @@
+"""Same-origin service. External provider access is off by default."""
+import asyncio
+import ipaddress
+import json
+import logging
+import os
+import re
+import secrets
+import time
+from datetime import datetime, timezone
+from hashlib import sha256
+from pathlib import Path
+from typing import TypedDict
+from uuid import UUID
+
+import psycopg
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
+from langgraph.graph import END, START, StateGraph
+from starlette.requests import ClientDisconnect
+
+from .providers import LangChainProvider, OfflineEmbeddings
+from .storage import Database, SessionContext
+from .turn import Decision, calculate, resolve, validate
+
+LOG = logging.getLogger("uvicorn.error")
+STATIC = Path(__file__).with_name("static")
+COOKIE = "__Host-backstage"
+UNAVAILABLE = "I couldn’t verify the current records. Please try again shortly."
+REQUEST_BYTES = 12_288
+CONCURRENT_TURNS = 8
+SESSION_REQUESTS = 12
+DAILY_REQUESTS_PER_ADDRESS = 120
+DAILY_REQUESTS = 2_000
+
+
+class Rejected(Exception):
+    def __init__(self, status, message):
+        self.status, self.message = status, message
+
+
+class Turn(TypedDict, total=False):
+    message: str
+    snapshot: dict
+    context: SessionContext
+    request: dict
+    db_remaining: float
+    rank: list
+    decision: Decision
+    draft: dict
+    answer: dict
+    timings: dict
+    reserved_tokens: int
+
+
+def safe_answer(state, message):
+    return {"state": state, "message": message, "sources": [], "history": [], "timeline": []}
+
+
+def graph(db, provider, cap):
+    offline = OfflineEmbeddings()
+
+    async def reserve(state, amount):
+        if not cap:
+            return False
+        start = asyncio.get_running_loop().time()
+        try:
+            return await db.reserve("provider-tokens", amount, cap, start + state["db_remaining"])
+        finally:
+            state["db_remaining"] -= asyncio.get_running_loop().time() - start
+
+    async def resolve_node(state: Turn):
+        start = time.monotonic()
+        request = resolve(state["message"], state["snapshot"], state["context"])
+        reserved = 0
+        if provider and not request.get("error") and request["kind"] is None:
+            amount = len(state["message"].encode()) + 1024
+            if await reserve(state, amount):
+                reserved = amount
+                try:
+                    async with asyncio.timeout(3):
+                        request["kind"] = await provider.interpret(state["message"])
+                except Exception:
+                    pass
+        return {"request": request, "reserved_tokens": reserved, "db_remaining": state["db_remaining"],
+                "timings": {**state["timings"], "resolve": round((time.monotonic() - start) * 1000)}}
+
+    async def retrieve_node(state: Turn):
+        start = time.monotonic()
+        request, snapshot = state["request"], state["snapshot"]
+        if request.get("error"):
+            return {"rank": []}
+        reserved = state["reserved_tokens"]
+        vector = None
+        adapter = offline if snapshot["model"] == offline.model else provider
+        if adapter is offline:
+            vector = await offline.aembed_query(state["message"])
+        elif adapter and snapshot["model"] == adapter.model:
+            amount = len(state["message"].encode()) + 128
+            if await reserve(state, amount):
+                reserved += amount
+                try:
+                    async with asyncio.timeout(1.5):
+                        vector = await adapter.aembed_query(state["message"])
+                except Exception:
+                    pass
+        kind = request["kind"]
+        kinds = {"transfer": ["set"], "entry": ["entry"], "bags": ["bags"],
+                 "walk": ["walk"], "set": ["set"]}.get(kind, ["set", "entry", "bags", "walk"])
+        venues = request["venues"]
+        venue = venues[-1] if venues and kind in {"entry", "bags", "walk"} else None
+        acts = (request["acts"] or request["candidates"]) if kinds == ["set"] else None
+        db_start = asyncio.get_running_loop().time()
+        deadline = db_start + state["db_remaining"]
+        try:
+            rank = await db.rank(snapshot, request["day"], kinds, state["message"], vector,
+                                 deadline, acts=acts or None, venue=venue)
+        except psycopg.errors.DataException:
+            if vector is None:
+                raise
+            rank = await db.rank(snapshot, request["day"], kinds, state["message"], None,
+                                 deadline, acts=acts or None, venue=venue)
+        return {"rank": rank, "reserved_tokens": reserved,
+                "db_remaining": deadline - asyncio.get_running_loop().time(),
+                "timings": {**state["timings"], "retrieve": round((time.monotonic() - start) * 1000)}}
+
+    async def decision_node(state: Turn):
+        start = asyncio.get_running_loop().time()
+        request = state["request"]
+        deadline = start + state["db_remaining"]
+        if request.get("error"):
+            return {"draft": safe_answer("clarify", request["error"])}
+        decision = Decision(db, state["snapshot"], request, deadline, state["rank"])
+        draft = await calculate(decision)
+        elapsed = asyncio.get_running_loop().time() - start
+        return {"decision": decision, "draft": draft, "db_remaining": state["db_remaining"] - elapsed,
+                "timings": {**state["timings"], "decide": round(elapsed * 1000)}}
+
+    def validate_node(state: Turn):
+        start = time.monotonic()
+        decision = state.get("decision")
+        answer = validate(decision, state["draft"]) if decision else state["draft"]
+        return {"answer": answer,
+                "timings": {**state["timings"], "validate": round((time.monotonic() - start) * 1000)}}
+
+    builder = StateGraph(Turn)
+    builder.add_node("resolve", resolve_node)
+    builder.add_node("retrieve", retrieve_node)
+    builder.add_node("decide", decision_node)
+    builder.add_node("validate_render", validate_node)
+    builder.add_edge(START, "resolve")
+    builder.add_edge("resolve", "retrieve")
+    builder.add_edge("retrieve", "decide")
+    builder.add_edge("decide", "validate_render")
+    builder.add_edge("validate_render", END)
+    return builder.compile()
+
+
+async def payload(request):
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise Rejected(400, "Send a JSON chat request.")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > REQUEST_BYTES:
+            raise Rejected(400, "The chat request is too large.")
+        body.extend(chunk)
+    try:
+        data = json.loads(body)
+        message = data["message"]
+        turn_id = UUID(data["turn_id"])
+        revision = data["revision"]
+        if (not isinstance(message, str) or not message.strip() or len(message) > 2000
+                or "\x00" in message or type(revision) is not int or not 0 <= revision < 2**31):
+            raise ValueError
+        message.encode("utf-8")
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        raise Rejected(400, "Send a message of 1 to 2,000 characters and a valid turn reference.") from None
+    return message.strip(), turn_id, revision
+
+
+def same_origin(request, origin):
+    header = request.headers.get("origin")
+    expected = origin or f"{request.url.scheme}://{request.url.netloc}"
+    return (header is None or header == expected) and request.headers.get("sec-fetch-site") not in {
+        "cross-site", "same-site",
+    }
+
+
+def create_app(db=None, *, provider=None, cap=0, origin=None):
+    db = db if db is not None else Database(os.environ.get("DATABASE_URL", ""))
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    flow = graph(db, provider, cap)
+    slots = asyncio.Semaphore(CONCURRENT_TURNS)
+
+    @app.get("/health/live")
+    async def live():
+        return {"status": "live"}
+
+    @app.get("/health/ready")
+    async def ready():
+        try:
+            await db.snapshot(asyncio.get_running_loop().time() + 1)
+        except Exception:
+            return JSONResponse({"status": "unavailable"}, status_code=503)
+        return {"status": "ready"}
+
+    @app.get("/")
+    async def index():
+        return FileResponse(STATIC / "index.html", headers={
+            "Content-Security-Policy": "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+        })
+
+    @app.get("/assets/{name}")
+    async def asset(name: str):
+        if name not in {"chat.js", "chat.css"}:
+            return JSONResponse({}, status_code=404)
+        return FileResponse(STATIC / name)
+
+    @app.get("/api/session")
+    async def session_state(request: Request):
+        sid = request.cookies.get(COOKIE, "")
+        session = None
+        if re.fullmatch(r"[a-f0-9]{64}", sid):
+            try:
+                session = await db.session(sid, asyncio.get_running_loop().time() + 1)
+            except Exception:
+                return JSONResponse({"status": "unavailable"}, status_code=503)
+        return JSONResponse({"revision": session[0] if session else 0},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/chat")
+    async def chat(request: Request):
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        request_id = secrets.token_hex(12)
+        status, timings, reserved = 503, {}, 0
+        result = safe_answer("unavailable", UNAVAILABLE)
+        new_id = None
+        try:
+            async with asyncio.timeout_at(started + 7.9):
+                if not same_origin(request, origin):
+                    raise Rejected(400, "Chat requests must come from this site.")
+                message, turn_id, revision = await payload(request)
+                async with slots:
+                    db_start = loop.time()
+                    deadline = db_start + 1
+                    snapshot = await db.snapshot(deadline)
+                    address = request.client.host if request.client else ""
+                    try:
+                        peer = ipaddress.ip_address(address).compressed
+                    except ValueError:
+                        peer = "unknown"
+                    # Daily quota keys retain only a rotating address digest.
+                    day = datetime.now(timezone.utc).date().isoformat()
+                    key = sha256((day + ":" + peer).encode()).hexdigest()
+                    if not await db.reserve("requests", 1, DAILY_REQUESTS, deadline):
+                        raise Rejected(429, "The daily chat limit has been reached.")
+                    if not await db.reserve("peer:" + key, 1, DAILY_REQUESTS_PER_ADDRESS, deadline):
+                        raise Rejected(429, "Too many requests. Please try again later.")
+                    sid = request.cookies.get(COOKIE, "")
+                    session: tuple[int, SessionContext] | None = (
+                        await db.session(sid, deadline) if re.fullmatch(r"[a-f0-9]{64}", sid) else None
+                    )
+                    if session is None:
+                        if revision != 0:
+                            raise Rejected(409, "This conversation expired. Start a new conversation.")
+                        sid = new_id = secrets.token_hex(32)
+                        await db.new_session(sid, deadline)
+                        session = (0, {})
+                    if session[0] != revision:
+                        raise Rejected(409, "This conversation already advanced. Start a new conversation if needed.")
+                    context = session[1]
+                    now = time.time()
+                    rate = [stamp for stamp in context.get("_rate", []) if now - stamp < 60]
+                    if len(rate) >= SESSION_REQUESTS:
+                        raise Rejected(429, "Too many messages. Try again in a minute.")
+                    output = await flow.ainvoke({
+                        "message": message, "snapshot": snapshot, "context": context,
+                        "db_remaining": deadline - loop.time(),
+                        "timings": {"queue": round((db_start - started) * 1000)},
+                    })
+                    timings, reserved = output["timings"], output["reserved_tokens"]
+                    candidate = output["answer"]
+                    next_context = candidate.pop("_context", None)
+                    if candidate["state"] != "unavailable":
+                        if next_context is None:
+                            next_context = context if output["request"].get("day") == context.get("day") else {}
+                        if not await db.commit_turn(sid, revision, turn_id, next_context, [*rate, now],
+                                                    loop.time() + output["db_remaining"]):
+                            raise Rejected(409, "This turn was already applied or the conversation advanced.")
+                        result = {**candidate, "revision": revision + 1}
+                        status = 200
+        except Rejected as error:
+            result, status = safe_answer("rejected", error.message), error.status
+        except ClientDisconnect:
+            result, status = safe_answer("rejected", "The request was interrupted."), 400
+        except Exception:
+            # Driver and provider exceptions can include data or connection details.
+            pass
+        LOG.info("chat request_id=%s outcome=%s status=%d ms=%d stages=%s reserved_tokens=%d",
+                 request_id, result["state"], status, round((loop.time() - started) * 1000), timings, reserved)
+        response = JSONResponse(result, status_code=status, headers={
+            "Cache-Control": "no-store", "X-Request-ID": request_id,
+        })
+        if new_id and status == 200:
+            response.set_cookie(COOKIE, new_id, secure=True, httponly=True, samesite="strict", path="/")
+        return response
+
+    return app
+
+
+def configured_app():
+    enabled = os.environ.get("LIVE_PROVIDER_ENABLED") == "1"
+    cap = int(os.environ.get("DAILY_PROVIDER_TOKEN_CAP", "0"))
+    provider = None
+    if enabled and cap > 0:
+        provider = LangChainProvider(os.environ["EMBEDDING_MODEL"], os.environ["CHAT_MODEL"])
+    return create_app(provider=provider, cap=cap, origin=os.environ.get("PUBLIC_ORIGIN"))

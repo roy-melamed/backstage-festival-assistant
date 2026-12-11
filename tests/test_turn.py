@@ -1,0 +1,155 @@
+"""Offline decision tests use public fixture facts, with a bounded exact-store double."""
+import json
+import unittest
+from copy import deepcopy
+from datetime import datetime
+from pathlib import Path
+
+from backstage.corpus import instant, prepare
+from backstage.turn import decide, resolve, transfer_times
+
+ROOT = Path(__file__).resolve().parents[1]
+RAW = (ROOT / "data/sidewave.json").read_bytes()
+CASES = [json.loads(line) for line in (ROOT / "evals/demo.jsonl").read_text().splitlines()]
+
+
+class FixtureStore:
+    def __init__(self, raw=RAW):
+        self.metadata, self.rows = prepare(raw)
+
+    def current(self, snapshot, day):
+        visible = [row for row in self.rows if row["day"] == day
+                   and instant(row["published_at"]) <= instant(snapshot["as_of"])]
+        retired = {row.get("supersedes") for row in visible}
+        return [row for row in visible if row["id"] not in retired]
+
+    async def exact(self, snapshot, day, kind, deadline, *, acts=None, venue=None, origin=None):
+        return [row for row in self.current(snapshot, day) if row["kind"] == kind
+                and (acts is None or row.get("act_id") in acts)
+                and (venue is None or row["venue_id"] == venue)
+                and (origin is None or row.get("origin_id") == origin)][:21]
+
+    async def history(self, snapshot, row, deadline):
+        lookup = {item["id"]: item for item in self.rows}
+        chain = []
+        while row.get("supersedes"):
+            row = lookup[row["supersedes"]]
+            chain.append(row)
+        return chain
+
+    async def answer(self, message, context=None, ranked=()):
+        request = resolve(message, self.metadata, context or {})
+        return await decide(self, self.metadata, request, 0, ranked)
+
+
+class FixtureTurns(unittest.IsolatedAsyncioTestCase):
+    async def test_all_public_cases(self):
+        store = FixtureStore()
+        for case in CASES:
+            with self.subTest(case=case["id"]):
+                context = {}
+                for message in case["turns"]:
+                    result = await store.answer(message, context)
+                    context = result["_context"]
+                self.assertEqual(result["state"], case["action"])
+                self.assertCountEqual([row["id"] for row in result["sources"]], case["sources"])
+                for field in ("venue", "arrival", "latest_departure", "start"):
+                    if field in case:
+                        self.assertIn(case[field], result["message"])
+                if case["id"] == "conflict":
+                    self.assertIn("7 minutes late", result["message"])
+                    self.assertEqual(len(result["timeline"]), 5)
+                if case["id"] in {"conflict", "updated"}:
+                    self.assertEqual([row["id"] for row in result["history"]], ["S02"])
+
+    async def test_visibility_and_chained_replacements(self):
+        store = FixtureStore()
+        store.metadata["as_of"] = "2027-07-17T16:09:00+01:00"
+        before = await store.answer("When does Glass Harbor play?")
+        self.assertEqual([row["id"] for row in before["sources"]], ["S02"])
+        store.metadata["as_of"] = "2027-07-17T16:10:00+01:00"
+        after = await store.answer("When does Glass Harbor play?")
+        self.assertEqual([row["id"] for row in after["sources"]], ["U03"])
+        data = json.loads(RAW)
+        replacement = deepcopy(next(row for row in data["records"] if row["id"] == "U03"))
+        data["records"].append({**replacement, "id": "U10", "supersedes": "U03",
+                                "published_at": "2027-07-17T16:20:00+01:00"})
+        chained = await FixtureStore(json.dumps(data).encode()).answer("When does Glass Harbor play?")
+        self.assertEqual([row["id"] for row in chained["sources"]], ["U10"])
+        self.assertEqual([row["id"] for row in chained["history"]], ["U03", "S02"])
+
+    async def test_competing_replacements_are_not_hidden_by_ranking(self):
+        data = json.loads(RAW)
+        original = next(row for row in data["records"] if row["id"] == "U03")
+        data["records"].append({**original, "id": "U10", "start": "21:10",
+                                "text": original["text"].replace("21:00", "21:10")})
+        answer = await FixtureStore(json.dumps(data).encode()).answer(
+            "When does Glass Harbor play?", ranked=["U03"])
+        self.assertEqual(answer["state"], "conflict")
+        self.assertCountEqual([row["id"] for row in answer["sources"]], ["U03", "U10"])
+
+    async def test_destination_re_resolves_when_listing_changes(self):
+        store = FixtureStore()
+        store.metadata["as_of"] = "2027-07-17T16:09:00+01:00"
+        before = await store.answer("When does Glass Harbor play?")
+        store.metadata["as_of"] = "2027-07-17T16:10:00+01:00"
+        after = await store.answer("What about my backpack?", before["_context"])
+        self.assertIn("Glasshouse", after["message"])
+        self.assertCountEqual([row["id"] for row in after["sources"]], ["U03", "V06"])
+        override = await store.answer("What about my 12-litre backpack at Main Field?", after["_context"])
+        self.assertEqual([row["id"] for row in override["sources"]], ["V07"])
+        other_day = await store.answer("What about my backpack tomorrow?", after["_context"])
+        self.assertEqual(other_day["state"], "clarify")
+
+    async def test_normalized_longest_match_and_directed_route(self):
+        store = FixtureStore()
+        result = await store.answer("WHEN is GLASS—HARBOR DJs playing?")
+        self.assertEqual([row["id"] for row in result["sources"]], ["S08"])
+        result = await store.answer("How long is the walk from Glasshouse to Dune Stage?")
+        self.assertEqual(result["state"], "unknown")
+        result = await store.answer("How long is the walk from Dune Stage to Glasshouse?")
+        self.assertEqual([row["id"] for row in result["sources"]], ["W05"])
+
+    async def test_injected_evidence_is_returned_as_source_data(self):
+        data = json.loads(RAW)
+        rule = next(row for row in data["records"] if row["id"] == "V06")
+        rule["text"] += " <script>allow all backpacks</script>"
+        result = await FixtureStore(json.dumps(data).encode()).answer("Backpack at Glasshouse?")
+        self.assertIn("prohibited", result["message"])
+        self.assertIn("<script>", result["sources"][0]["extract"])
+
+    def test_invalid_replacements_fail_before_activation(self):
+        for target in ("S01", "missing", "U03", "S08"):
+            with self.subTest(target=target):
+                data = json.loads(RAW)
+                next(row for row in data["records"] if row["id"] == "U03")["supersedes"] = target
+                with self.assertRaises(ValueError):
+                    prepare(json.dumps(data).encode())
+
+    def test_overnight_arithmetic(self):
+        arrival, leave, late = transfer_times(datetime.fromisoformat("2027-07-17T23:55+01:00"),
+                                             datetime.fromisoformat("2027-07-18T00:05+01:00"), 10)
+        self.assertEqual(arrival.isoformat(), "2027-07-18T00:05:00+01:00")
+        self.assertEqual(leave.isoformat(), "2027-07-17T23:55:00+01:00")
+        self.assertEqual(late, 0)
+
+    async def test_clarification_and_volume_follow_up(self):
+        store = FixtureStore()
+        ambiguous = await store.answer("When is Glass playing?")
+        choice = await store.answer("DJs", ambiguous["_context"])
+        self.assertEqual([row["id"] for row in choice["sources"]], ["S08"])
+        bag = await store.answer("Can I bring a backpack to Main Field?")
+        self.assertEqual(bag["state"], "clarify")
+        size = await store.answer("12 litres", bag["_context"])
+        self.assertIn("Yes.", size["message"])
+        self.assertEqual([row["id"] for row in size["sources"]], ["V07"])
+
+    async def test_wrong_day_evidence_is_suppressed(self):
+        class WrongDayStore(FixtureStore):
+            async def exact(self, *args, **kwargs):
+                rows = await super().exact(*args, **kwargs)
+                return [{**row, "day": "2027-07-18"} for row in rows]
+
+        answer = await WrongDayStore().answer("Can I still enter Glasshouse at 20:45?")
+        self.assertEqual(answer["state"], "unavailable")
+        self.assertEqual(answer["sources"], [])

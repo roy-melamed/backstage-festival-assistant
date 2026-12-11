@@ -1,0 +1,118 @@
+"""Validate the controlled fixture before it can become an active snapshot."""
+import hashlib
+import json
+import re
+import unicodedata
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+
+def normalize(value):
+    return " ".join(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", value).casefold()))
+
+
+def slug(value):
+    return normalize(value).replace(" ", "-")
+
+
+def instant(value):
+    result = datetime.fromisoformat(value)
+    if result.utcoffset() is None:
+        raise ValueError("Publication and snapshot instants require offsets")
+    return result
+
+
+def clock(day, value, zone):
+    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+        raise ValueError("Expected HH:MM")
+    return datetime.combine(date.fromisoformat(day), time.fromisoformat(value), ZoneInfo(zone))
+
+
+def prepare(raw):
+    data = json.loads(raw)
+    zone = data["timezone"]
+    snapshot = instant(data["as_of"])
+    if snapshot.astimezone(ZoneInfo(zone)).date().isoformat() != data["day"]:
+        raise ValueError("Snapshot day mismatch")
+    rows = {}
+    acts: dict[str, str] = {}
+    venues: dict[str, str] = {}
+    for source in data["records"]:
+        row = dict(source)
+        key = row["id"]
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", key) or key in rows:
+            raise ValueError("Invalid or duplicate document ID")
+        row["day"] = date.fromisoformat(row.get("day", data["day"])).isoformat()
+        instant(row["published_at"])
+        venue = row["venue_id"] = slug(row["venue"])
+        if not venue or (venue in venues and venues[venue] != row["venue"]):
+            raise ValueError("Invalid venue identity")
+        venues[venue] = row["venue"]
+        kind, source_text = row["kind"], row["text"]
+        if not isinstance(source_text, str) or not 0 < len(source_text) <= 4000:
+            raise ValueError("Invalid evidence text")
+        if kind == "set":
+            act = row["act_id"]
+            if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", act) or not normalize(row["artist"]):
+                raise ValueError("Invalid act identity")
+            if act in acts and acts[act] != row["artist"]:
+                raise ValueError("Inconsistent act identity")
+            acts[act] = row["artist"]
+            start, end = (clock(row["day"], row[field], zone) for field in ("start", "end"))
+            if (row["start"] not in source_text or row["end"] not in source_text
+                    or normalize(row["venue"]) not in normalize(source_text)):
+                raise ValueError("Unverified set time or venue")
+            row["start_at"] = start.isoformat()
+            row["end_at"] = (end + timedelta(days=end < start)).isoformat()
+        elif kind == "entry":
+            clock(row["day"], row["last_entry"], zone)
+            if f'{row["last_entry"]} inclusive' not in source_text:
+                raise ValueError("Unverified inclusive cutoff")
+            row["inclusive"] = True
+        elif kind == "walk":
+            row["origin_id"] = slug(row["origin"])
+            if (type(row["minutes"]) is not int or not 0 < row["minutes"] <= 180
+                    or not re.search(rf'(?<!\d){row["minutes"]} minutes?\b', source_text)):
+                raise ValueError("Invalid route duration")
+        elif kind == "bags":
+            if type(row["backpacks"]) is not bool:
+                raise ValueError("Invalid backpack constraint")
+            if row["backpacks"]:
+                limit = row["max_backpack_litres"]
+                if type(limit) is not int or limit <= 0 or f"up to {limit} litres" not in source_text:
+                    raise ValueError("Unverified backpack allowance")
+            elif "no backpacks" not in source_text.casefold():
+                raise ValueError("Unverified backpack prohibition")
+            row["hand_carried_a4"] = "hand-carried bags up to a4" in source_text.casefold()
+        else:
+            raise ValueError("Unknown record kind")
+        rows[key] = row
+    if not rows:
+        raise ValueError("Empty snapshot")
+    for row in sorted(rows.values(), key=lambda item: instant(item["published_at"])):
+        target = row.get("supersedes")
+        previous = rows.get(target)
+        if target is not None:
+            fields = ("kind", "day", "act_id") if row["kind"] == "set" else (
+                "kind", "day", "origin_id", "venue_id")
+            if (previous is None or any(row.get(field) != previous.get(field) for field in fields)
+                    or instant(previous["published_at"]) >= instant(row["published_at"])):
+                raise ValueError("Invalid replacement")
+        if row["kind"] == "set":
+            occurrence = previous["occurrence_id"] if previous else row.get("occurrence_id", row["id"])
+            if (not isinstance(occurrence, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", occurrence)
+                    or (previous and row.get("occurrence_id", occurrence) != occurrence)):
+                raise ValueError("Invalid occurrence ID")
+            row["occurrence_id"] = occurrence
+        if row["kind"] == "walk" and row["origin_id"] not in venues:
+            raise ValueError("Unknown route origin")
+    aliases = data.get("aliases", {})
+    if any(not normalize(alias) or not isinstance(ids, list) or not ids
+           or any(act not in acts for act in ids) for alias, ids in aliases.items()):
+        raise ValueError("Invalid aliases")
+    return {
+        "digest": hashlib.sha256(raw).hexdigest(), "festival": data["festival"],
+        "day": data["day"], "timezone": zone, "as_of": data["as_of"],
+        "acts": acts, "venues": venues,
+        "aliases": {normalize(alias): ids for alias, ids in aliases.items()},
+    }, list(rows.values())

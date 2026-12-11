@@ -1,0 +1,7 @@
+*
+!backstage/
+!backstage/**
+!data/
+!data/sidewave.json
+!requirements.txt
+**/__pycache__

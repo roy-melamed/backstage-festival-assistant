@@ -1,0 +1,94 @@
+"use strict";
+
+const form = document.querySelector("#chat-form");
+const conversation = document.querySelector("#conversation");
+const message = document.querySelector("#message");
+const send = document.querySelector("#send");
+const status = document.querySelector("#status");
+const suggestions = document.querySelector("#suggestions");
+let revision = 0;
+let busy = false;
+
+function element(tag, text, className) {
+  const item = document.createElement(tag);
+  if (text !== undefined) item.textContent = text;
+  if (className) item.className = className;
+  return item;
+}
+
+function evidence(title, sources) {
+  const details = element("details");
+  details.append(element("summary", title));
+  const list = element("ul");
+  for (const source of sources) {
+    const entry = element("li");
+    entry.append(element("strong", source.id), document.createTextNode(" · " + source.extract));
+    list.append(entry);
+  }
+  details.append(list);
+  return details;
+}
+
+function addTurn(speaker, value, result) {
+  const turn = element("article", undefined, result ? "turn assistant" : "turn visitor");
+  turn.append(element("strong", speaker, "speaker"), element("p", value));
+  if (result?.timeline?.length) {
+    const timeline = element("ol", undefined, "timeline");
+    timeline.setAttribute("aria-label", "Transfer timeline");
+    for (const event of result.timeline) {
+      const item = element("li");
+      item.append(element("strong", event.time), element("span", event.label));
+      timeline.append(item);
+    }
+    turn.append(timeline);
+  }
+  if (result?.sources?.length) turn.append(evidence("Sources", result.sources));
+  if (result?.history?.length) turn.append(evidence("Schedule history · superseded", result.history));
+  conversation.append(turn);
+  conversation.scrollTop = conversation.scrollHeight;
+}
+
+async function readRevision() {
+  const response = await fetch("/api/session", { cache: "no-store", signal: AbortSignal.timeout(3000) });
+  if (!response.ok) throw new Error("Session unavailable");
+  revision = (await response.json()).revision;
+}
+
+form.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const question = message.value.trim();
+  if (busy || !question) return;
+  busy = true;
+  send.disabled = true;
+  suggestions.hidden = true;
+  message.value = "";
+  status.textContent = "Checking the current records…";
+  addTurn("You", question);
+  try {
+    await readRevision();
+    const response = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: question, revision, turn_id: crypto.randomUUID() }),
+      signal: AbortSignal.timeout(9000),
+    });
+    const result = await response.json();
+    addTurn("Backstage", result.message, result);
+    if (!response.ok) message.value = question;
+  } catch {
+    addTurn("Backstage", "The chat is temporarily unavailable. Please try again.", {});
+    message.value = question;
+  } finally {
+    busy = false;
+    send.disabled = false;
+    status.textContent = "";
+    message.focus();
+  }
+});
+
+suggestions.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-prompt]");
+  if (!button || busy) return;
+  message.value = button.dataset.prompt;
+  form.requestSubmit();
+});
