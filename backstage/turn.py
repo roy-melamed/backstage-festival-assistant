@@ -22,23 +22,36 @@ def matches(text, names):
     return list(dict.fromkeys(identity for _, _, identity in named_spans(text, names)))
 
 
-def directed_endpoints(text, names, *, sets=False):
+def directed_endpoints(text, names, *, acts=(), departing=False):
     roles: dict[str, set[str]] = {"origin": set(), "destination": set()}
     previous_end = 0
     for start, end, identity in named_spans(text, names):
         prefix = text[previous_end:start]
-        if re.search(r"\bor (?:the )?$", prefix):
+        if re.search(r"\bor (?:the )?$|\bor (?:still )?(?:watch|catch|make|walk|head|go|leave)\b", prefix):
             return []
-        if re.search(r"\b(?:from|leave|leaving|depart(?:ing)?(?: from)?|set off from"
-                     r"|stay(?:ing)? (?:to|until) (?:the )?end of) (?:the )?$", prefix):
+        if ORIGIN.search(prefix) or (departing and re.search(
+            r"\b(?:i am|i m|we are|we re) (?:currently |now )?at (?:the )?$", prefix
+        )):
             roles["origin"].add(identity)
-        if (sets and re.match(r" (?:s set )?(?:ends|finishes|wraps up|has (?:ended|finished))\b", text[end:])
+        if identity in acts and re.search(
+            r"\b(?:watch(?:ing)?|see(?:ing)?|stay(?:ing)? for) (?:the )?"
+            r"(?:end|finale|final (?:song|number)|closing (?:song|number)) of $", prefix
+        ):
+            roles["origin"].add(identity)
+        if (identity in acts
+                and re.match(
+                    r" (?:s (?:set|show|performance|slot) )?(?:ends?|finish(?:es)?|wraps? up|is (?:over|done)|comes to an end"
+                    r"|has (?:ended|finished)|to (?:end|finish))\b", text[end:]
+                )
                 and (not prefix or re.search(
-                    r"\b(?:after|once|when|(?:stay(?:ing)?|wait(?:ing)?) (?:there )?until) $", prefix
+                    r"\b(?:after|once|when|if|as soon as|(?:stay(?:ing)?|wait(?:ing)?) (?:there )?until|wait(?:ing)? for"
+                    r"|watch(?:ing)?|see(?:ing)?|hear(?:ing)?)"
+                    r" (?:(?:the )?(?:set|show|performance|slot) (?:by|from|of) )?$", prefix
                 ))):
             roles["origin"].add(identity)
-        if re.search(r"\b(?:to|into|enter(?:ing)?|reach|catch|make(?: it to)?"
-                     r"|arrive at|get in at|last entry (?:at|for)) (?:the )?$", prefix):
+        if DESTINATION.search(prefix) or (
+            departing and re.fullmatch(r"(?: at (?:exactly )?[0-9 ]+(?:[ap] m|[ap]m)?)? for (?:the )?", prefix)
+        ):
             roles["destination"].add(identity)
         previous_end = end
     origin, destination = roles["origin"], roles["destination"]
@@ -49,7 +62,39 @@ def directed_endpoints(text, names, *, sets=False):
 
 
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
-DEPARTURE = re.compile(r"\b(?:leave|leaving|depart(?:ing|ure)?|head (?:out|from|over)|set off)\b")
+ORIGIN = re.compile(
+    r"\b(?:from|leave|leaving|depart(?:ing)?(?: from)?|set(?:ting)? off from|out of"
+    r"|(?:start(?:ing)?|begin(?:ning)?)(?: (?:my|our|the) (?:walk|journey))? (?:at|from)"
+    r"|(?:stay|staying) (?:to|until) (?:the )?end of)"
+    r"(?: (?:just outside|right outside|inside|the grounds of|the gates of))* (?:the )?$"
+)
+DESTINATION = re.compile(
+    r"\b(?:to|into|inside|enter(?:ing)?|reach|catch|make(?: it (?:over )?to)?|in time for|arrive at|get in at|last entry (?:at|for)"
+    r"|(?:get (?:in|inside)|be (?:let in|admitted)|arrive) (?:(?:over|back|there) )?at"
+    r"|(?:get into|enter) (?:the )?(?:venue|stage|hall) at"
+    r"|(?:let|admit) (?:me|us) (?:in (?:(?:over|back) )?at|into|to)|admission (?:at|to)|doors? (?:at|of))"
+    r"(?: (?:straight|directly|on time))* (?:the )?$"
+)
+DEPARTURE = re.compile(
+    r"\b(?:leav(?:e|ing)|depart(?:ing|ure)?|head(?:ing)? (?:out|from|over)"
+    r"|set(?:ting)? off|(?:start(?:ing)?|begin(?:ning)?)(?: (?:my|our|the) (?:walk|journey))? (?:from|at)"
+    r"|(?:walk(?:ing)?|go(?:ing)?|com(?:e|ing)) (?:out of|from))\b"
+)
+ENTRY = re.compile(
+    r"\b(?:enter|entry|admission|admitted|arriv(?:e|al|ing)|cut ?off|get in(?:to)?"
+    r"|let (?:me|us|people) in|let (?:in|inside)|stop admitting|doors? (?:clos(?:e|es|ing)|shut)"
+    r"|doors?(?: .{0,48})? (?:be|still) open|last chance to get in|too late)\b"
+)
+VOLUME = re.compile(r"(?<![\w.,+~−-])([0-9]{1,5}(?:\.[0-9]{1,3})?)\s*-?\s*(?:lit(?:re|er)s?|l)\b", re.I)
+VOLUME_UNIT = re.compile(r"\blit(?:re|er)s?\b|(?:\d|\b)l\b", re.I)
+CAPACITY_SUBJECT = r"(?:it|mine|this one|that one|my one|my (?:back ?pack|rucksack|bag)|the (?:back ?pack|rucksack|bag))"
+CAPACITY_BAG = r"(?:back ?packs?|rucksacks?|bags?|handbags?|purses?|totes?|ones?)"
+CAPACITY_ALLOWED = r"(?:allowed|ok|okay|acceptable|fine|permitted)"
+CAPACITY_RELATION = (
+    r"(?:is|s|holds?|fits?|takes?|has(?: a capacity of)?|carries|comes in at"
+    r"|(?:is|s) (?:rated|listed)(?: for| as| at)?)"
+)
+BACKPACKS = {"backpack", "backpacks", "back pack", "back packs", "rucksack", "rucksacks"}
 CLOCK = re.compile(
     r"(?<![\w:])(?P<hour>\d{1,2})(?:(?P<separator>[:.])(?P<minute>\d{2}))?"
     r"\s*(?P<period>[ap]\.?m\.?|in the (?:morning|afternoon|evening)|at night|tonight)?(?![\w:])",
@@ -140,6 +185,52 @@ def time_relation(message, start, end):
     return relation
 
 
+def exact_capacity(message, venue_labels):
+    """Accept a single quantity only in a supported capacity statement or question."""
+    amounts = list(VOLUME.finditer(message))
+    if len(amounts) != 1:
+        return None
+    amount = amounts[0]
+    raw_before, raw_after = message[:amount.start()].rstrip(), message[amount.end():].strip()
+    if (raw_before.endswith(("-", "−", "/", ".")) or re.search(r"[0-9],$", raw_before)
+            or re.match(r"[-−/]", raw_after) or re.search(r"[+±~≈≠≤≥<>=]", raw_before + raw_after)):
+        return None
+    raw_after = re.sub(r"\b(?:on\s+)?[0-9]{4}-[0-9]{2}-[0-9]{2}[.!?]*$", "", raw_after, flags=re.I)
+    before, after = normalize(raw_before), normalize(raw_after)
+    after = re.sub(r"\b(?:on )?(?:today|tomorrow|yesterday|" + "|".join(WEEKDAYS) + r")$", "", after).strip()
+    for label in venue_labels:
+        venue = re.escape(normalize(label))
+        before = re.sub(rf"^(?:at|in|inside) (?:the )?{venue}(?: |$)", "", before)
+        after = re.sub(rf"(?:^| )(?:at|in|inside|into|to) (?:the )?{venue}$", "", after).strip()
+    before = re.sub(r"^(?:here|there)(?: |$)", "", before)
+    after = re.sub(r"(?:^| )(?:here|there)$", "", after).strip()
+    if re.fullmatch(
+        rf"(?:{CAPACITY_SUBJECT} (?:(?:actually|only) )?{CAPACITY_RELATION}(?: a)?"
+        r"|(?:the |its )?capacity(?: is)?|mine|my one|this one|that one)", before
+    ):
+        allowed = after in {"", "of capacity", "when full"}
+    elif re.fullmatch(r"(?:would|is|does)", before):
+        allowed = bool(re.fullmatch(rf"(?:be )?(?:fit|work|count|{CAPACITY_ALLOWED})", after))
+    elif re.fullmatch(
+        r"(?:(?:can|could|may|should) (?:i|we) (?:bring|take|carry|use|have)"
+        r"|is it (?:ok|okay|allowed|permitted|fine) to (?:bring|take|carry)"
+        r"|(?:what|how) about|is|are|would|i (?:have|own|am bringing))?(?: ?(?:my|our|the|a|an))?"
+        r"(?: ?(?:small|large|compact|regular|standard))?", before
+    ) and re.match(rf"{CAPACITY_BAG}\b", after):
+        allowed = bool(re.fullmatch(
+            rf"{CAPACITY_BAG}(?: (?:is |are |be )?(?:{CAPACITY_ALLOWED}|fit|work))?", after
+        ))
+    else:
+        allowed = before in {"", "what about", "how about", "just", "exactly"} and (
+            not after or bool(re.fullmatch(
+                rf"(?:for {CAPACITY_SUBJECT}|mine|{CAPACITY_SUBJECT} {CAPACITY_RELATION}"
+                rf"|is (?:its|the) capacity|is what {CAPACITY_SUBJECT} holds)", after
+            ))
+        )
+    value = float(amount[1])
+    return value if allowed and value > 0 else None
+
+
 def resolve(message, snapshot, context):
     text = normalize(message)
     try:
@@ -152,36 +243,51 @@ def resolve(message, snapshot, context):
     mentions, invalid_time = clock_mentions(message)
     times = [value for _, _, value in mentions]
     relations = [time_relation(message, start, end) for start, end, _ in mentions]
-    departure = DEPARTURE.search(message.lower())
+    departure = DEPARTURE.search(text)
     departure_times = []
-    if departure:
-        for position, end, value in mentions:
-            if position < departure.end():
+    for (position, _, value), relation in zip(mentions, relations):
+        before = normalize(message[:position])
+        after = normalize(message[position:])
+        movements = list(DEPARTURE.finditer(before))
+        if movements:
+            between = before[movements[-1].end():]
+            if ENTRY.search(between) or re.search(r"\b(?:reach|starts?)\b", between):
                 continue
-            between = normalize(message[departure.end():position])
-            if re.search(r"\b(?:arriv\w*|reach|get into|last entry|cut ?off|starts?)\b", between):
-                break
-            if time_relation(message, position, end) != "exact":
-                invalid_time = True
-            departure_times.append(value)
-    volume = re.search(r"(?<![\d.-])(\d{1,5}(?:\.\d{1,3})?)\s*[- ]?\s*(?:lit(?:re|er)s?|l)\b",
-                       message.casefold())
+        elif before not in {"", "at", "if at"} or not DEPARTURE.search(after):
+            continue
+        if relation != "exact":
+            invalid_time = True
+        departure_times.append(value)
+    volumes = list(VOLUME.finditer(message))
+    capacity_mentioned = bool(volumes or VOLUME_UNIT.search(message))
+    volume = exact_capacity(message, [snapshot["venues"][venue] for venue in venues]) if capacity_mentioned else None
     bag = re.search(r"\b(back\s?packs?|rucksacks?|bags?|handbags?|purses?|totes?|a[34])\b", text)
     bag_policy = re.search(r"\b(?:what (?:can i|i can|may i) (?:bring|carry|take)"
                            r"|what (?:items|belongings) (?:are allowed|can i bring)"
                            r"|(?:bring|carry|take) (?:my |our )?(?:stuff|belongings|personal items)"
                            r"|hand luggage|baggage|personal items|carry in(?:to)?|bring belongings)\b", text)
+    names = {**{act: snapshot["acts"][act] for act in acts},
+             **{venue: snapshot["venues"][venue] for venue in venues}}
+    direction = directed_endpoints(text, names, acts=acts, departing=bool(departure)) if len(names) == 2 else []
+    if set(acts) & set(venues):
+        direction = []
     if bag or bag_policy:
         kind = "bags"
-    elif len(acts) >= 2 and re.search(r"\b(stay|make|reach|get|walk|catch|transfer|end|leave|depart|admitted)\b", text):
+    elif len(acts) + len(venues) >= 2 and acts and venues and (
+        direction or departure or re.search(r"\b(?:walk|walking|transfer|head|reach|make it|get to)\b", text)
+    ):
         kind = "transfer"
-    elif len(venues) == 2 and (departure or re.search(
-            r"\b(make it|get in(?:to)?|last entry|cut off|cutoff|admitted|before doors|still enter)\b", text)):
+    elif len(acts) >= 2 and (direction or departure or ENTRY.search(text) or re.search(
+            r"\b(?:stay|wait|make|reach|get|walk|catch|transfer|end|ends|finishes)\b", text)):
+        kind = "transfer"
+    elif len(venues) == 2 and not ENTRY.search(text) and re.search(
+            r"\b(?:how long|walking time|walk time|duration)\b", text):
+        kind = "walk"
+    elif len(venues) == 2 and (departure or ENTRY.search(text) or re.search(r"\b(?:make|reach|get to)\b", text)):
         kind = "transfer"
     elif len(venues) == 2 and re.search(r"\b(walk|walking|transfer)\b", text):
         kind = "walk"
-    elif re.search(r"\b(enter|entry|admission|admitted|arriv(?:e|al|ing)|cut ?off|get in(?:to)?"
-                   r"|let (?:me|us|people) in|doors? (?:clos(?:e|es|ing)|shut)|last chance to get in|too late)\b", text):
+    elif ENTRY.search(text):
         kind = "entry"
     elif acts or re.search(r"\b(playing|play|set|starts?|ends?|schedule|moved|on stage)\b", text):
         kind = "set"
@@ -209,17 +315,39 @@ def resolve(message, snapshot, context):
             selections = [act for act in option_ids if text in normalize(snapshot["acts"][act]).split()]
             if len(selections) == 1:
                 acts, candidates = selections, []
-    volume_only = volume and normalize(message[:volume.start()]) in {
-        "", "what about", "how about", "it is", "it s", "mine is", "just", "about",
-    } and not normalize(message[volume.end():])
-    volume_reply = bool(kind is None and volume and (
-        carried.get("pending_detail") == "backpack_volume"
-        or (volume_only and (carried.get("venue") or carried.get("act")))
-    ))
-    venue_switch = bool(kind is None and len(venues) == 1 and carried.get("bag_topic")
-                        and re.search(r"^(?:(?:and|what about|how about|at|instead) )", text))
-    if volume_reply or venue_switch:
-        kind = "bags"
+    bag_name = bag[0] if bag else ""
+    bag_topic = carried.get("bag_topic")
+    if kind is None and capacity_mentioned:
+        target_context = venues or acts or carried.get("venue") or carried.get("act")
+        before = normalize(message[:volumes[0].start()]) if volumes else text
+        after = normalize(message[volumes[-1].end():]) if volumes else ""
+        venue_suffix = (
+            len(venues) == 1 and after in {
+                f"at {normalize(snapshot['venues'][venues[0]])}",
+                f"at the {normalize(snapshot['venues'][venues[0]])}",
+            }
+        )
+        bare_capacity = before in {"", "what about", "how about", "just", "about"} and (not after or venue_suffix)
+        referential_capacity = re.search(
+            r"\b(?:it|mine|this one|that one|my one)\b.*"
+            r"\b(?:is|s|holds?|fits?|takes?|has|carries|capacity|rated|listed|comes in at)\b", text
+        ) or re.search(r"\b(?:would|is|does)\b.*\b(?:fit|work|count|ok|okay|allowed|acceptable|fine)\b", text) or (
+            bool(re.fullmatch(rf"(?:for {CAPACITY_SUBJECT}|is (?:its|the) capacity)", after))
+        )
+        stated_capacity = before in {"capacity", "capacity is", "the capacity is", "its capacity is"}
+        if target_context and (bare_capacity or bag_topic or carried.get("pending_detail") == "backpack_volume"):
+            kind = "bags"
+            if (bare_capacity or referential_capacity or stated_capacity or volume is not None
+                    or re.match(rf"{CAPACITY_SUBJECT}\b", text)):
+                bag_name = bag_topic or "backpack"
+    if kind is None and bag_topic and re.fullmatch(
+        rf"(?:is|are|would) (?:a |the )?(?:small |large |compact |regular |standard )?"
+        rf"ones? (?:be )?{CAPACITY_ALLOWED}(?: here| there)?", text
+    ):
+        kind, bag_name = "bags", bag_topic
+    if (kind is None and len(venues) == 1 and bag_topic
+            and re.search(r"^(?:(?:and|what about|how about|at|instead) )", text)):
+        kind, bag_name = "bags", bag_topic
     pending_size = carried.get("pending_detail") == "hand_carried_size"
     size_reply = None
     if pending_size and kind is None and not (acts or venues or candidates):
@@ -238,17 +366,19 @@ def resolve(message, snapshot, context):
             venues = [carried["venue"]]
     if carried.get("pending") and kind is None and acts:
         kind = "set"
-    direction = []
-    if kind in {"transfer", "walk"}:
-        if kind == "transfer" and len(acts) == 2:
-            direction = directed_endpoints(text, {act: snapshot["acts"][act] for act in acts}, sets=True)
-        elif not acts or kind == "walk":
-            direction = directed_endpoints(text, {venue: snapshot["venues"][venue] for venue in venues})
+    if kind == "transfer" and direction and not departure_times and len(mentions) == 1:
+        position, _, value = mentions[0]
+        prefix = normalize(message[:position])
+        origin_spans = named_spans(prefix, {direction[0]: names[direction[0]]})
+        if (relations[0] == "exact" and origin_spans
+                and prefix[origin_spans[-1][1]:].strip() in {"at", "at exactly"}
+                and ORIGIN.search(prefix[:origin_spans[-1][0]])):
+            departure_times.append(value)
     return {"day": day, "kind": kind, "acts": acts, "venues": venues, "direction": direction,
             "time_relations": relations,
             "candidates": list(dict.fromkeys(candidates)), "times": times,
-            "volume": float(volume[1]) if volume else None,
-            "bag": bag[0] if bag else ("backpack" if volume_reply else carried["bag_topic"] if venue_switch else ""),
+            "volume": volume,
+            "bag": bag_name, "capacity_reply": capacity_mentioned and not bag,
             "message": message, "carried": carried,
             "size_reply": size_reply, "bag_policy": bool(bag_policy and not bag),
             "departure_times": departure_times, "invalid_time": invalid_time}
@@ -396,12 +526,12 @@ class Decision:
                 self.stop("unknown", f"The current records don’t establish a matching set on {self.day}.")
             acts = active
         if kind == "transfer":
-            if len(acts) != 2 and (acts or len(venues) != 2):
+            if len(acts) + len(venues) != 2:
                 self.stop("clarify", "Which two sets or venues are you trying to get between?")
             direction = req["direction"]
             if not direction:
                 self.stop("clarify", "Where are you leaving from, and where are you going?")
-            return await self.transfer(direction if acts else [], direction if not acts else [])
+            return await self.transfer(direction)
         if kind == "set":
             if len(acts) != 1:
                 self.stop("clarify", "Which act’s schedule would you like to check?")
@@ -443,8 +573,10 @@ class Decision:
             self.stop("clarify", "Which venue do you mean?")
         label = self.snapshot["venues"][venue]
         if kind == "bags":
-            if req["bag"] in {"backpack", "backpacks", "back pack", "back packs", "rucksack", "rucksacks"}:
+            if req["bag"] in BACKPACKS:
                 context["bag_topic"] = "backpack"
+            elif req["bag"]:
+                context["bag_topic"] = req["bag"]
             rules = await self.exact("bags", venue=venue)
             if not rules:
                 self.stop("unknown", f"The current records don’t establish bag rules at {label}.", context=context)
@@ -506,23 +638,16 @@ class Decision:
             self.stop("unknown", f"The current records don’t establish last entry at {label}.", context=context)
         return self.one(records, ("last_entry", "inclusive"), f"last entry at {label}")
 
-    async def transfer(self, acts, venues):
+    async def transfer(self, direction):
         req = self.request
         explicit = req["departure_times"]
-        if req["invalid_time"] or len(req["times"]) > 1 or (req["times"] and not explicit):
-            self.stop("clarify", "What time would you leave? Include AM or PM if needed.")
-        if not explicit and (not acts or DEPARTURE.search(req["message"].lower())):
-            self.stop("clarify", "What time would you leave? Include AM or PM if needed.")
-        if acts:
-            first = await self.set_for(acts[0])
-            second = await self.set_for(acts[1])
-            origin, venue = first["venue_id"], second["venue_id"]
-            sets = [first, second]
-            context = self.destination(second)
-        else:
-            origin, venue = venues
-            sets = []
-            context = {"day": self.day, "venue": venue}
+        origin_name, destination_name = direction
+        first = await self.set_for(origin_name) if origin_name in req["acts"] else None
+        second = await self.set_for(destination_name) if destination_name in req["acts"] else None
+        origin = first["venue_id"] if first else origin_name
+        venue = second["venue_id"] if second else destination_name
+        sets = (first, second)
+        context = self.destination(second) if second else {"day": self.day, "venue": venue}
 
         routes = await self.exact("walk", venue=venue, origin=origin)
         if not routes:
@@ -531,6 +656,10 @@ class Decision:
                       f"don’t establish the walking time from {start_name} to {end_name}.", context=context)
         route = self.one(routes, ("minutes",), "the walking time for that direction")
         gate = await self.gate(venue)
+        if req["invalid_time"] or len(req["times"]) > 1 or (req["times"] and not explicit):
+            self.stop("clarify", "What time would you leave? Include AM or PM if needed.")
+        if not explicit and (first is None or DEPARTURE.search(req["message"].lower())):
+            self.stop("clarify", "What time would you leave? Include AM or PM if needed.")
         departure = self.transfer_departure(sets)
         cutoff = clock(self.day, gate["last_entry"], self.snapshot["timezone"])
         arrival, latest, late = transfer_times(departure, cutoff, route["minutes"])
@@ -538,12 +667,12 @@ class Decision:
                    if late else "Yes, using the listed walk time.")
         sets_message = ""
         history = []
-        if sets:
-            first, second = sets
+        if first:
             end = self.display(instant(first["end_at"]))
+            sets_message += f'{first["artist"]} ends at {first["venue"]} at {end}. '
+        if second:
             start = self.display(instant(second["start_at"]))
-            sets_message = (f'{first["artist"]} ends at {first["venue"]} at {end}. '
-                            f'{second["artist"]} now starts at {second["venue"]} at {start}. ')
+            sets_message += f'{second["artist"]} now starts at {second["venue"]} at {start}. '
             history = await self.db.history(self.snapshot, second, self.deadline)
         stated = f"If you leave at {self.display(departure)}, the" if explicit else "The"
         message = (
@@ -552,7 +681,8 @@ class Decision:
             f'Leave by {self.display(latest)} using the listed walk time and allow extra time for crowds.'
         )
         timeline = self.transfer_timeline(sets, route, gate, departure, cutoff, arrival, latest)
-        return self.result("calculate", message, [*sets, route, gate], context, timeline, history)
+        return self.result("calculate", message, [*(row for row in sets if row), route, gate],
+                           context, timeline, history)
 
     def transfer_departure(self, sets):
         explicit = self.request["departure_times"]
@@ -569,12 +699,11 @@ class Decision:
         ]
         if explicit:
             events.append((departure, "Your departure", []))
-        if sets:
-            first, second = sets
-            events.extend([
-                (instant(first["end_at"]), "First set ends", [first["id"]]),
-                (instant(second["start_at"]), "Next set starts", [second["id"]]),
-            ])
+        first, second = sets
+        if first:
+            events.append((instant(first["end_at"]), "First set ends", [first["id"]]))
+        if second:
+            events.append((instant(second["start_at"]), "Next set starts", [second["id"]]))
         events.sort(key=lambda event: event[0].timestamp())
         return [{"time": self.display(at), "label": label, "sources": ids} for at, label, ids in events]
 
@@ -584,6 +713,8 @@ class Decision:
         allowance = " Small hand-carried bags up to A4 size are permitted." if row["hand_carried_a4"] else ""
         bag = self.request["bag"]
         size_reply = self.request["size_reply"]
+        if self.request["capacity_reply"] and not bag:
+            self.stop("clarify", "Which bag are you asking about, and what is its capacity?", sources, context)
         if size_reply is not None or bag in {
             "bag", "bags", "handbag", "handbags", "purse", "purses", "tote", "totes", "a4", "a3",
         }:
@@ -598,13 +729,15 @@ class Decision:
                                    sources, context)
             return self.result("answer", f"Yes, if it’s hand-carried. {label} allows bags up to A4 size.",
                                sources, context)
+        if not bag:
+            self.stop("clarify", "Which type of bag do you mean?", sources, context)
         if not row["backpacks"]:
             message = f"Backpacks are prohibited at {label}." + allowance
         else:
             limit = row["max_backpack_litres"]
             volume = self.request["volume"]
             if volume is None:
-                self.stop("clarify", f"{label} allows backpacks up to {limit} litres. How many litres is yours?",
+                self.stop("clarify", f"{label} allows backpacks up to {limit} litres. What is your backpack’s exact capacity in litres?",
                           sources, {**context, "pending_detail": "backpack_volume"})
             verdict = "Yes" if volume <= limit else "No"
             message = f"{verdict}. {label} allows backpacks up to {limit} litres."
@@ -613,17 +746,22 @@ class Decision:
     def valid_timeline(self, timeline, sources):
         if not timeline:
             return True
-        if [row["kind"] for row in sources] not in (["set", "set", "walk", "entry"], ["walk", "entry"]):
+        if len(sources) < 2 or len(sources) > 4 or len(self.request["direction"]) != 2:
             return False
-        *sets, walk, gate = sources
-        if gate["venue_id"] != walk["venue_id"]:
+        *set_rows, walk, gate = sources
+        if walk["kind"] != "walk" or gate["kind"] != "entry" or gate["venue_id"] != walk["venue_id"]:
             return False
-        if sets:
-            first, second = sets
-            if (walk["origin_id"] != first["venue_id"] or walk["venue_id"] != second["venue_id"]):
-                return False
-        elif (not self.request["departure_times"]
-              or self.request["direction"] != [walk["origin_id"], walk["venue_id"]]):
+        if any(row["kind"] != "set" for row in set_rows):
+            return False
+        set_by_act = {row["act_id"]: row for row in set_rows}
+        origin, destination = self.request["direction"]
+        expected_acts = {endpoint for endpoint in (origin, destination) if endpoint in self.request["acts"]}
+        if set(set_by_act) != expected_acts or len(set_by_act) != len(set_rows):
+            return False
+        first, second = sets = (set_by_act.get(origin), set_by_act.get(destination))
+        if (walk["origin_id"] != (first["venue_id"] if first else origin)
+                or walk["venue_id"] != (second["venue_id"] if second else destination)
+                or (not first and not self.request["departure_times"])):
             return False
         cutoff = clock(self.day, gate["last_entry"], self.snapshot["timezone"])
         departure = self.transfer_departure(sets)
@@ -654,10 +792,12 @@ async def calculate(decision):
         result = await decision.decide()
     except Terminal as terminal:
         result = terminal.result
-    if (result["_context"] is None
-            and decision.request["carried"].get("pending_detail") == "hand_carried_size"
-            and decision.request["size_reply"] is None):
-        result["_context"] = {}
+    carried = decision.request["carried"]
+    if result["_context"] is None and (
+        (carried.get("pending_detail") == "hand_carried_size" and decision.request["size_reply"] is None)
+        or (carried.get("bag_topic") and decision.request["kind"] != "bags")
+    ):
+        result["_context"] = {"day": decision.day}
     return result
 
 

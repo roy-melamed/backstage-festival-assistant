@@ -338,3 +338,171 @@ class BrowserSessionContract(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(answer["state"], state)
                     self.assertTrue(answer["message"].startswith(prefix), answer["message"])
                     self.assertEqual([row["id"] for row in answer["sources"]], ["V04"])
+
+    async def test_movement_entry_and_capacity_with_independent_records(self):
+        from httpx import ASGITransport, AsyncClient
+        from backstage.api import create_app
+
+        published = "2027-07-16T11:00:00+01:00"
+        records = [
+            dict(id="T01", kind="set", act_id="iris-relay", artist="Iris Relay", venue="Copper Court",
+                 start="18:50", end="19:43", text="Iris Relay plays at Copper Court from 18:50 to 19:43."),
+            dict(id="T02", kind="set", act_id="velvet-tide", artist="Velvet Tide", venue="Lantern Hall",
+                 start="20:00", end="20:40", text="Velvet Tide plays at Lantern Hall from 20:00 to 20:40."),
+            dict(id="T03", kind="walk", origin="Copper Court", venue="Lantern Hall", minutes=9,
+                 text="The walk from Copper Court to Lantern Hall takes 9 minutes."),
+            dict(id="T04", kind="entry", venue="Lantern Hall", last_entry="19:52",
+                 text="Lantern Hall admits arrivals through 19:52 inclusive."),
+            dict(id="T05", kind="walk", origin="Lantern Hall", venue="River Deck", minutes=4,
+                 text="The walk from Lantern Hall to River Deck takes 4 minutes."),
+            dict(id="T06", kind="bags", venue="Copper Court", backpacks=True, max_backpack_litres=9,
+                 text="Copper Court allows small backpacks up to 9 litres."),
+            dict(id="T07", kind="bags", venue="Lantern Hall", backpacks=True, max_backpack_litres=14,
+                 text="Lantern Hall allows small backpacks up to 14 litres."),
+            dict(id="T08", kind="bags", venue="River Deck", backpacks=False,
+                 text="No backpacks inside River Deck. Small hand-carried bags up to A4 size are permitted."),
+        ]
+        fixture = dict(festival="Harbour Lights", day="2027-07-17", timezone="Europe/London",
+                       as_of="2027-07-17T17:00:00+01:00",
+                       records=[dict(row, published_at=published) for row in records])
+        store = SessionStore(json.dumps(fixture).encode())
+        async with AsyncClient(transport=ASGITransport(app=create_app(store)),
+                               base_url="http://localhost:8000") as client:
+            async def send(question, previous=None):
+                response = await client.post("/api/chat", json={
+                    "message": question, "revision": previous["revision"] if previous else 0,
+                    "conversation": previous["conversation"] if previous else None,
+                    "turn_id": str(uuid4()),
+                })
+                self.assertEqual(response.status_code, 200, response.text)
+                return response.json()
+
+            for question, arrival, verdict in (
+                ("I’m starting my walk at Copper Court at 19:41. Will they let me in at Lantern Hall?",
+                 "19:50", "Yes,"),
+                ("Can I make it over to Lantern Hall if I set off from just outside Copper Court at 19:43?",
+                 "19:52", "Yes,"),
+                ("At 19:44 I'll head over from Copper Court. Can I still get into Lantern Hall?",
+                 "19:53", "No."),
+                ("From Copper Court at 19:43, can I make it into Lantern Hall?", "19:52", "Yes,"),
+                ("I'm currently at Copper Court. If I leave at 19:41, can I enter Lantern Hall?",
+                 "19:50", "Yes,"),
+                ("Can I make it over to Velvet Tide once Iris Relay has finished?", "19:52", "Yes,"),
+            ):
+                with self.subTest(question=question):
+                    result = await send(question)
+                    self.assertEqual(result["state"], "calculate")
+                    self.assertTrue(result["message"].startswith(verdict))
+                    self.assertIn(arrival, result["message"])
+                    self.assertTrue({"T03", "T04"} <= {row["id"] for row in result["sources"]})
+            ambiguous = await send("Can I still get in if I'm at Lantern Hall and Copper Court?")
+            self.assertEqual(ambiguous["state"], "clarify")
+            self.assertEqual(ambiguous["sources"], [])
+            for question in (
+                "Will they let me in at Lantern Hall if I’m heading over from River Deck?",
+                "Is admission at Lantern Hall possible from River Deck?",
+                "Can I get into River Deck if I leave Lantern Hall at 19:40?",
+            ):
+                result = await send(question)
+                self.assertEqual(result["state"], "unknown")
+                self.assertEqual(result["timeline"], [])
+                self.assertEqual(result["sources"], [])
+                self.assertTrue("walking time" in result["message"] or "last entry" in result["message"])
+            cutoff = await send("When do they stop admitting people at Lantern Hall?")
+            self.assertIn("19:52", cutoff["message"])
+            self.assertEqual([row["id"] for row in cutoff["sources"]], ["T04"])
+
+            first = await send("What is the backpack limit at Copper Court?")
+            switched = await send("What about Lantern Hall instead?", first)
+            at_limit = await send("Mine is rated for 14 litres of capacity.", switched)
+            self.assertTrue(at_limit["message"].startswith("Yes. Lantern Hall"))
+            self.assertEqual([row["id"] for row in at_limit["sources"]], ["T07"])
+            over = await send("It actually holds 15L when full.", at_limit)
+            self.assertTrue(over["message"].startswith("No. Lantern Hall"))
+            self.assertEqual([row["id"] for row in over["sources"]], ["T07"])
+            switched_back = await send("What about 14 litres at Copper Court?", over)
+            self.assertTrue(switched_back["message"].startswith("No. Copper Court"))
+            self.assertEqual([row["id"] for row in switched_back["sources"]], ["T06"])
+            range_reply = await send("Mine holds between 8 or 11 litres.", switched_back)
+            self.assertEqual(range_reply["state"], "clarify")
+            new_topic = await send("When does Velvet Tide play?", range_reply)
+            topic_reply = await send("Mine holds 14 litres.", new_topic)
+            self.assertEqual(topic_reply["state"], "clarify")
+            self.assertEqual(topic_reply["sources"], [])
+            dated_bag = await send("Can I take my backpack into Lantern Hall?")
+            wrong_day = await send("Mine holds 14 litres tomorrow.", dated_bag)
+            self.assertEqual(wrong_day["state"], "clarify")
+            self.assertEqual(wrong_day["sources"], [])
+            hand_carried = await send("Can I take a hand-carried bag into River Deck?")
+            dimensions = await send("It has a capacity of 8 litres.", hand_carried)
+            self.assertEqual(dimensions["state"], "clarify")
+            self.assertIn("no larger than A4", dimensions["message"])
+            self.assertEqual([row["id"] for row in dimensions["sources"]], ["T08"])
+            unbound = await send("Mine holds 14 litres.")
+            self.assertEqual(unbound["state"], "clarify")
+            self.assertEqual(unbound["sources"], [])
+
+    async def test_capacity_requires_one_exact_measurement(self):
+        from httpx import ASGITransport, AsyncClient
+        from backstage.api import create_app
+
+        async with AsyncClient(transport=ASGITransport(app=create_app(SessionStore())),
+                               base_url="http://localhost:8000") as client:
+            async def send(question, previous=None):
+                response = await client.post("/api/chat", json={
+                    "message": question, "revision": previous["revision"] if previous else 0,
+                    "conversation": previous["conversation"] if previous else None,
+                    "turn_id": str(uuid4()),
+                })
+                self.assertEqual(response.status_code, 200, response.text)
+                return response.json()
+
+            for question in (
+                "Mine is about 15 litres.",
+                "Mine holds a minimum of 12 litres.",
+                "Mine holds between 12 and 18 litres.",
+                "Mine is 12 to 18 litres.",
+                "Mine holds no more than 15 litres.",
+                "Mine could be 12 or 15 litres.",
+                "Mine is 12 litres or 15 litres.",
+                "Mine is 15 litres, not 18.",
+                "Mine isn't 15 litres.",
+                "Mine is 1,015 litres.",
+                "Mine is 15,5 litres.",
+                "Mine holds 14..5 litres.",
+                "Mine is 1/2 litre.",
+                "Mine is - 15 litres.",
+                "Mine is ~15L.",
+                "Mine is ≤ 15 L.",
+                "Mine is 15 litres 2027 07 17.",
+                "Mine holds 0 litres.",
+                "Can I bring an approximately 15-litre backpack into Main Field?",
+            ):
+                with self.subTest(question=question):
+                    context = await send("What is the backpack limit at Main Field?")
+                    context = await send(question, context)
+                    self.assertEqual(context["state"], "clarify", context["message"])
+                    self.assertIn("exact capacity", context["message"])
+                    self.assertEqual([row["id"] for row in context["sources"]], ["V07"])
+            context = await send("What is the backpack limit at Main Field?")
+            for question, verdict in (
+                ("15 litres for mine.", "Yes."),
+                ("Mine holds 15.1 litres.", "No."),
+                ("It is 15 litres.", "Yes."),
+                ("Mine, 15 litres.", "Yes."),
+                ("Can I bring a 16-litre backpack to Main Field?", "No."),
+            ):
+                with self.subTest(question=question):
+                    context = await send(question, context)
+                    self.assertEqual(context["state"], "answer", context["message"])
+                    self.assertTrue(context["message"].startswith(verdict), context["message"])
+                    self.assertEqual([row["id"] for row in context["sources"]], ["V07"])
+
+            switched = await send("What about Glasshouse instead?", context)
+            reply = await send("15 litres for mine.", switched)
+            self.assertIn("Backpacks are prohibited at Glasshouse", reply["message"])
+            self.assertEqual([row["id"] for row in reply["sources"]], ["V06"])
+            entry = await send("Can I enter Glasshouse at 20:45?", reply)
+            self.assertEqual(entry["state"], "calculate")
+            self.assertTrue(entry["message"].startswith("Yes."))
+            self.assertEqual([row["id"] for row in entry["sources"]], ["V04"])
