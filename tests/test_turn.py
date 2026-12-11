@@ -191,3 +191,62 @@ class FixtureTurns(unittest.IsolatedAsyncioTestCase):
                 answer = await store.answer("What about my backpack at Glasshouse?")
                 self.assertEqual(answer["state"], "unavailable")
                 self.assertEqual(answer["sources"], [])
+
+    async def test_a4_disjunctions_and_ranges_require_clarification(self):
+        store = FixtureStore()
+        for description in ("A4 bag or larger", "A4-sized bag or bigger", "A3 or A4 bag",
+                            "bag between A4 and A3", "A4–A3 bag", "A4-sized to A3-sized bag",
+                            "bag from A4 to A3"):
+            with self.subTest(description=description):
+                answer = await store.answer(f"Can I bring an {description} to Glasshouse?")
+                self.assertEqual(answer["state"], "clarify")
+                self.assertIn("no larger than A4", answer["message"])
+                self.assertEqual([row["id"] for row in answer["sources"]], ["V06"])
+
+    async def test_entry_text_bound_to_venue_and_cutoff_in_ingestion_and_turns(self):
+        for text in (
+            "Main Field admits arrivals through 20:45 inclusive. No admission after that time.",
+            "Glasshouse admits arrivals through 20:46 inclusive. No admission after that time.",
+            "Glasshouse does not admit arrivals through 20:45 inclusive.",
+        ):
+            with self.subTest(text=text):
+                fixture = json.loads(RAW)
+                rule = next(row for row in fixture["records"] if row["id"] == "V04")
+                rule["text"] = text
+                with self.assertRaisesRegex(ValueError, "Unverified entry"):
+                    prepare(json.dumps(fixture).encode())
+                store = FixtureStore()
+                active = next(row for row in store.rows if row["id"] == "V04")
+                active["text"] = text
+                for message in ("Can I still enter Glasshouse at 20:45?", CASES[0]["turns"][0]):
+                    result = await store.answer(message)
+                    self.assertEqual(result["state"], "unavailable")
+                    self.assertEqual(result["sources"], [])
+                    self.assertEqual(result["timeline"], [])
+                    self.assertNotIn("20:45", result["message"])
+
+    async def test_hand_carried_size_replies_are_bound_to_the_pending_question(self):
+        store = FixtureStore()
+        transfer = await store.answer(CASES[0]["turns"][0])
+        question = await store.answer("Can I bring an A4 bag or larger?", transfer["_context"])
+        self.assertEqual(question["state"], "clarify")
+        for message, state, prefix in (("Yes", "answer", "Yes"), ("No", "answer", "No"),
+                                       ("Not sure", "clarify", "Is it")):
+            with self.subTest(message=message):
+                answer = await store.answer(message, question["_context"])
+                self.assertEqual(answer["state"], state)
+                self.assertTrue(answer["message"].startswith(prefix))
+                self.assertCountEqual([row["id"] for row in answer["sources"]], ["U03", "V06"])
+        topic = await store.answer("Can I enter Glasshouse at 20:45?", question["_context"])
+        self.assertEqual([row["id"] for row in topic["sources"]], ["V04"])
+        for message, context in (
+            ("Yes", topic["_context"]),
+            ("Yes, today", {**question["_context"], "day": "2027-07-18"}),
+        ):
+            answer = await store.answer(message, context)
+            self.assertEqual(answer["state"], "clarify")
+            self.assertEqual(answer["sources"], [])
+        for message in ("Yes at Main Field", "Yes tomorrow", "Can I bring an A4 bag to Main Field?"):
+            answer = await store.answer(message, question["_context"])
+            self.assertNotIn("V06", [row["id"] for row in answer["sources"]])
+            self.assertFalse(answer["message"].startswith("Yes"))

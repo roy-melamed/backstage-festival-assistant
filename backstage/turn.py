@@ -3,7 +3,7 @@ import re
 from datetime import date, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from .corpus import bag_claims, clock, instant, normalize
+from .corpus import bag_claims, clock, entry_policy_supported, instant, normalize
 
 
 def matches(text, names):
@@ -77,6 +77,17 @@ def resolve(message, snapshot, context):
                 acts, candidates = selections, []
     if kind is None and carried.get("pending_detail") == "backpack_volume" and volume:
         kind = "bags"
+    pending_size = carried.get("pending_detail") == "hand_carried_size"
+    size_reply = None
+    if pending_size and kind is None and not (acts or venues or candidates):
+        if text in {"yes", "yes it is", "yes it fits"}:
+            size_reply = "within"
+        elif text in {"no", "no it isn t", "no it does not", "no it doesn t"}:
+            size_reply = "ineligible"
+        elif text in {"maybe", "not sure", "i m not sure", "i don t know", "unsure"}:
+            size_reply = "unclear"
+        if size_reply is not None:
+            kind = "bags"
     if kind in {"entry", "bags"} and not acts and not venues and not candidates:
         if carried.get("act"):
             acts = [carried["act"]]
@@ -87,7 +98,8 @@ def resolve(message, snapshot, context):
     return {"day": day, "kind": kind, "acts": acts, "venues": venues,
             "candidates": list(dict.fromkeys(candidates)), "times": times,
             "volume": float(volume[1]) if volume else None,
-            "bag": bag[0] if bag else "", "message": message, "carried": carried}
+            "bag": bag[0] if bag else "", "message": message, "carried": carried,
+            "size_reply": size_reply}
 
 
 def display(value, day):
@@ -97,9 +109,12 @@ def display(value, day):
 
 def a4_size(message):
     text = normalize(message)
+    if re.search(r"\b(?:a[3-5]\b.*\bor|or\b.*\ba[3-5]|between\b.*\ba[3-5])\b"
+                 r"|\ba[3-5](?: (?:size|sized|bags?))* (?:to )?a[3-5]\b"
+                 r"|\bfrom a[3-5]\b", text):
+        return None
     if re.search(r"\b(?:not|unsure|uncertain|maybe|might|possibly|approximately|about|around|roughly) (?:an? )?a4\b"
-                 r"|\b(?:unsure|uncertain|maybe|might|possibly|not sure|don t know)\b.*\ba4\b"
-                 r"|\ba4 (?:or|to) (?:larger|bigger|a3)\b", text):
+                 r"|\b(?:unsure|uncertain|maybe|might|possibly|not sure|don t know)\b.*\ba4\b", text):
         return None
     comparison = re.search(r"\b((?:no |not )?)(larger|bigger|wider|taller|longer|smaller) than a4\b", text)
     if comparison:
@@ -170,6 +185,9 @@ class Decision:
                         or claims[1] != row.get("max_backpack_litres")
                         or claims[2] is not row["hand_carried_a4"]):
                     self.stop("unavailable", "I couldn’t verify the supporting bag policy.")
+            if kind == "entry" and (row["venue"] != self.snapshot["venues"].get(row["venue_id"])
+                                    or row.get("inclusive") is not True or not entry_policy_supported(row)):
+                self.stop("unavailable", "I couldn’t verify the supporting entry policy.")
             self.rows[row["id"]] = row
         return sorted(rows, key=lambda row: (self.rank.get(row["id"], 999), row["id"]))
 
@@ -333,14 +351,15 @@ class Decision:
         sources = [*provenance, row]
         allowance = " Small hand-carried bags up to A4 size are permitted." if row["hand_carried_a4"] else ""
         bag = self.request["bag"]
-        if bag in {"bag", "bags", "a4", "a3"}:
+        size_reply = self.request["size_reply"]
+        if size_reply is not None or bag in {"bag", "bags", "a4", "a3"}:
             if not allowance:
                 self.stop("unknown", f"The current records don’t establish a hand-carried bag allowance at {label}.")
-            size = a4_size(self.request["message"])
-            if size is None:
+            size = size_reply or a4_size(self.request["message"])
+            if size in {None, "unclear"}:
                 self.stop("clarify", "Is it a hand-carried bag no larger than A4?",
                           sources, {**context, "pending_detail": "hand_carried_size"})
-            if size == "oversized":
+            if size in {"oversized", "ineligible"}:
                 return self.result("answer", f"No. {label} only permits hand-carried bags up to A4 size.",
                                    sources, context)
             return self.result("answer", f"Yes, if it’s hand-carried. {label} allows bags up to A4 size.",
@@ -401,9 +420,14 @@ class Decision:
 
 async def calculate(decision):
     try:
-        return await decision.decide()
+        result = await decision.decide()
     except Terminal as terminal:
-        return terminal.result
+        result = terminal.result
+    if (result["_context"] is None
+            and decision.request["carried"].get("pending_detail") == "hand_carried_size"
+            and decision.request["size_reply"] is None):
+        result["_context"] = {}
+    return result
 
 
 def validate(decision, result):

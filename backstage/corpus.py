@@ -43,6 +43,17 @@ def bag_claims(row):
     raise ValueError("Unverified bag policy extract")
 
 
+def entry_policy_supported(row):
+    """Check the venue and inclusive cutoff in the exact displayed extract."""
+    cutoff = row["last_entry"]
+    if not isinstance(cutoff, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", cutoff):
+        return False
+    sentence = f'{row["venue"]} admits arrivals through {cutoff} inclusive'
+    extract = row["text"][:360]
+    return (re.search(rf"(?<!\d){re.escape(cutoff)}(?!\d)", extract) is not None
+            and normalize(extract) in {normalize(sentence), normalize(sentence + ". No admission after that time.")})
+
+
 def prepare(raw):
     data = json.loads(raw)
     zone = data["timezone"]
@@ -81,8 +92,8 @@ def prepare(raw):
             row["end_at"] = (end + timedelta(days=end < start)).isoformat()
         elif kind == "entry":
             clock(row["day"], row["last_entry"], zone)
-            if f'{row["last_entry"]} inclusive' not in source_text:
-                raise ValueError("Unverified inclusive cutoff")
+            if row.get("inclusive", True) is not True or not entry_policy_supported(row):
+                raise ValueError("Unverified entry venue or inclusive cutoff")
             row["inclusive"] = True
         elif kind == "walk":
             row["origin_id"] = slug(row["origin"])
