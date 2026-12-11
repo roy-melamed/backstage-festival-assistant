@@ -350,7 +350,7 @@ class FixtureTurns(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["state"], "unknown")
             self.assertIn("walking time from Glasshouse to Dune Stage", result["message"])
             self.assertNotIn("22:00", result["message"])
-            self.assertEqual(result["sources"], [])
+            self.assertEqual([row["id"] for row in result["sources"]], ["U03"])
             self.assertEqual(result["timeline"], [])
 
         for question in (

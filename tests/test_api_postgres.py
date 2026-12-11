@@ -506,3 +506,88 @@ class BrowserSessionContract(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(entry["state"], "calculate")
             self.assertTrue(entry["message"].startswith("Yes."))
             self.assertEqual([row["id"] for row in entry["sources"]], ["V04"])
+
+    async def test_closing_events_venue_changes_and_partial_provenance(self):
+        from httpx import ASGITransport, AsyncClient
+        from backstage.api import create_app
+
+        fixture = json.loads(RAW)
+        cutoff = next(row for row in fixture["records"] if row["id"] == "V04")
+        cutoff["last_entry"] = "20:52"
+        cutoff["text"] = "Glasshouse admits arrivals through 20:52 inclusive."
+        store = SessionStore(json.dumps(fixture).encode())
+        async with AsyncClient(transport=ASGITransport(app=create_app(store)),
+                               base_url="http://localhost:8000") as client:
+            async def send(question, previous=None):
+                response = await client.post("/api/chat", json={
+                    "message": question, "revision": previous["revision"] if previous else 0,
+                    "conversation": previous["conversation"] if previous else None,
+                    "turn_id": str(uuid4()),
+                })
+                self.assertEqual(response.status_code, 200, response.text)
+                return response.json()
+
+            for question in (
+                "Can I catch Neon Orchard’s encore and then make it through the gates for Glass Harbor?",
+                "Can we get in for Glass Harbor if we stay for Neon Orchard’s final song?",
+                *(f"After Neon Orchard’s closing {term}, can we get in for Glass Harbor?"
+                  for term in ("bar", "bars", "note", "notes", "chord", "chords")),
+                "After Neon Orchard’s closing bars, can I arrive before the cutoff for Glass Harbor?",
+                "Can I catch Glass Harbor’s encore after Neon Orchard’s last song?",
+                "Can I get through the gates for Glass Harbor after I catch Neon Orchard’s encore?",
+            ):
+                with self.subTest(question=question):
+                    result = await send(question)
+                    self.assertEqual(result["state"], "calculate", result["message"])
+                    self.assertTrue(result["message"].startswith("Yes,"))
+                    self.assertIn("20:52", result["message"])
+                    self.assertCountEqual([row["id"] for row in result["sources"]], ["S01", "U03", "W05", "V04"])
+
+            for leave, arrival, verdict in (("20:39", "20:51", "Yes,"), ("20:41", "20:53", "No.")):
+                result = await send(f"If I leave Neon Orchard at {leave}, can I get through the gates for Glass Harbor?")
+                self.assertEqual(result["state"], "calculate", result["message"])
+                self.assertTrue(result["message"].startswith(verdict))
+                self.assertIn(arrival, result["message"])
+            ambiguous = await send("Can I catch Neon Orchard’s encore and Glass Harbor’s last song?")
+            self.assertEqual(ambiguous["state"], "clarify")
+            self.assertEqual(ambiguous["sources"], [])
+
+            for question, verdict in (
+                ("If I head over to Main Field instead, can I bring a 12-litre backpack?", "Yes."),
+                ("And if I go back to Main Field, is a 15L backpack okay?", "Yes."),
+                ("Change of plans: Main Field. Would a small 16 litre backpack be allowed?", "No."),
+                ("Instead of Glasshouse, I am going to Main Field. Will they allow my 15 litre backpack?", "Yes."),
+                ("If we're switching to Main Field, is my 12 litre backpack okay?", "Yes."),
+                ("Actually, I'm headed to Main Field instead. May I take a 16-litre backpack?", "No."),
+                ("If it’s Main Field instead, is a 15-litre backpack allowed?", "Yes."),
+            ):
+                with self.subTest(question=question):
+                    result = await send(question)
+                    self.assertEqual(result["state"], "answer", result["message"])
+                    self.assertTrue(result["message"].startswith(verdict))
+                    self.assertEqual([row["id"] for row in result["sources"]], ["V07"])
+            for question in (
+                "If I go to Main Field instead, can I bring an approximately 15 litre backpack?",
+                "If we switch to Main Field, would a 13 to 17 litre backpack be allowed?",
+                "If I don't go to Main Field, can I bring a 12 litre backpack?",
+                "If I go to Main Field or Glasshouse, can I bring a 12 litre backpack?",
+                "And if I go back to Main Field or Glasshouse, is a 15L backpack okay?",
+                "If I go to Main Field, can I bring a 12 litre backpack into Glasshouse?",
+            ):
+                result = await send(question)
+                self.assertEqual(result["state"], "clarify", result["message"])
+
+            store.rows = [row for row in store.rows if row["id"] != "W05"]
+            question = "Can I catch Neon Orchard’s encore and then make it through the gates for Glass Harbor?"
+            missing_walk = await send(question)
+            self.assertEqual(missing_walk["state"], "unknown")
+            self.assertIn("walking time from Dune Stage to Glasshouse", missing_walk["message"])
+            self.assertCountEqual([row["id"] for row in missing_walk["sources"]], ["S01", "U03"])
+            self.assertEqual(missing_walk["timeline"], [])
+            store.rows = FixtureStore(json.dumps(fixture).encode()).rows
+            store.rows = [row for row in store.rows if row["id"] != "V04"]
+            missing_policy = await send(question)
+            self.assertEqual(missing_policy["state"], "unknown")
+            self.assertIn("last entry at Glasshouse", missing_policy["message"])
+            self.assertEqual([row["id"] for row in missing_policy["sources"]], ["U03"])
+            self.assertEqual(missing_policy["timeline"], [])
