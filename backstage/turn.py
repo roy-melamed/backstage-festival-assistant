@@ -22,36 +22,64 @@ def matches(text, names):
     return list(dict.fromkeys(identity for _, _, identity in named_spans(text, names)))
 
 
+CLOSING_MUSIC = (r"(?:encores?|finales?|(?:final|last|closing) (?:song|number|track|tune|bar|note|chord)s?|"
+                 r"(?:end|finish|close) of (?:the |their )?(?:set|show|performance))")
+ATTENDANCE = r"(?:catch(?:ing)?|caught|watch(?:ing|ed)?|see(?:ing)?|seen|hear(?:ing)?|heard|stay(?:ing)? for|listen(?:ing)? to)"
+SET_END_CLAUSE = (r"(?:after|once|when|if|as soon as|(?:stay(?:ing)?|wait(?:ing)?) (?:there )?until"
+                  r"|wait(?:ing)? for)")
+GATE_GOAL = re.compile(
+    r"\b(?:gates?|doors?|admission|(?:last )?entry|cutoff|cut off) (?:at|for|of|to) (?:the )?$"
+)
+MOVEMENT_GOAL = re.compile(
+    r"\b(?:get|make it|arrive|reach) (?:there |inside |in )?"
+    r"(?:past|through|before) (?:the )?(?:(?:last )?(?:entry|gates?|doors?|cutoff|cut off)"
+    r"|(?:they )?(?:close|shut|stop (?:admitting|letting (?:people|us|me) in)))"
+    r"(?: (?:close|closes|shut|shuts|in time|on time))* (?:at|for|of|to) (?:the )?$"
+)
+
+
 def directed_endpoints(text, names, *, acts=(), departing=False):
     roles: dict[str, set[str]] = {"origin": set(), "destination": set()}
     previous_end = 0
-    for start, end, identity in named_spans(text, names):
+    spans = named_spans(text, names)
+    for index, (start, end, identity) in enumerate(spans):
         prefix = text[previous_end:start]
+        next_start = spans[index + 1][0] if index + 1 < len(spans) else len(text)
+        suffix = text[end:next_start]
         if re.search(r"\bor (?:the )?$|\bor (?:still )?(?:watch|catch|make|walk|head|go|leave)\b", prefix):
             return []
         if ORIGIN.search(prefix) or (departing and re.search(
             r"\b(?:i am|i m|we are|we re) (?:currently |now )?at (?:the )?$", prefix
         )):
             roles["origin"].add(identity)
-        if identity in acts and re.search(
-            r"\b(?:watch(?:ing)?|see(?:ing)?|stay(?:ing)? for) (?:the )?"
-            r"(?:end|finale|final (?:song|number)|closing (?:song|number)) of $", prefix
-        ):
+        attendance = bool(re.search(rf"\b{ATTENDANCE} (?:the )?$", prefix))
+        temporal_prefix = bool(re.search(
+            rf"\b{SET_END_CLAUSE} (?:(?:i |we )?{ATTENDANCE} )?(?:the )?$", prefix
+        ))
+        closing_object = identity in acts and bool(re.match(
+            rf" (?:s |playing (?:its |their |the )?|play (?:its |their |the )?)?{CLOSING_MUSIC}\b", suffix
+        ))
+        closing_subject = identity in acts and (
+            re.search(rf"\b(?:{ATTENDANCE}|{SET_END_CLAUSE}) (?:the )?{CLOSING_MUSIC} (?:of|by|from) $", prefix)
+            or (re.match(
+                rf" (?:s (?:set|show|performance|slot|{CLOSING_MUSIC}) )?"
+                r"(?:ends?|finish(?:es)?|wraps? up|is (?:over|done)|comes to an end"
+                r"|has (?:ended|finished)|to (?:end|finish))\b", text[end:]
+            ) and (not prefix or attendance or re.search(
+                rf"\b{SET_END_CLAUSE} (?:(?:the )?(?:set|show|performance|slot|{CLOSING_MUSIC}) "
+                r"(?:by|from|of) )?$", prefix
+            )))
+        )
+        sequence = re.search(
+            r"\b(?:then|(?:and|but) (?:still|make|reach|get|go|head|walk)|(?:can|could|will|would) (?:i|we))\b",
+            suffix,
+        )
+        closing_departure = closing_object and (temporal_prefix or (attendance and sequence))
+        if closing_subject or closing_departure:
             roles["origin"].add(identity)
-        if (identity in acts
-                and re.match(
-                    r" (?:s (?:set|show|performance|slot) )?(?:ends?|finish(?:es)?|wraps? up|is (?:over|done)|comes to an end"
-                    r"|has (?:ended|finished)|to (?:end|finish))\b", text[end:]
-                )
-                and (not prefix or re.search(
-                    r"\b(?:after|once|when|if|as soon as|(?:stay(?:ing)?|wait(?:ing)?) (?:there )?until|wait(?:ing)? for"
-                    r"|watch(?:ing)?|see(?:ing)?|hear(?:ing)?)"
-                    r" (?:(?:the )?(?:set|show|performance|slot) (?:by|from|of) )?$", prefix
-                ))):
-            roles["origin"].add(identity)
-        if DESTINATION.search(prefix) or (
-            departing and re.fullmatch(r"(?: at (?:exactly )?[0-9 ]+(?:[ap] m|[ap]m)?)? for (?:the )?", prefix)
-        ):
+        if (not (closing_departure and attendance) and DESTINATION.search(prefix)) or GATE_GOAL.search(prefix) or (
+            MOVEMENT_GOAL.search(prefix)
+        ) or (departing and re.fullmatch(r"(?: at (?:exactly )?[0-9 ]+(?:[ap] m|[ap]m)?)? for (?:the )?", prefix)):
             roles["destination"].add(identity)
         previous_end = end
     origin, destination = roles["origin"], roles["destination"]
@@ -69,7 +97,7 @@ ORIGIN = re.compile(
     r"(?: (?:just outside|right outside|inside|the grounds of|the gates of))* (?:the )?$"
 )
 DESTINATION = re.compile(
-    r"\b(?:to|into|inside|enter(?:ing)?|reach|catch|make(?: it (?:over )?to)?|in time for|arrive at|get in at|last entry (?:at|for)"
+    r"\b(?:to|into|inside|enter(?:ing)?|reach|catch|make(?: it (?:over )?to)?|in time for|arrive at|get in (?:at|for)|last entry (?:at|for)"
     r"|(?:get (?:in|inside)|be (?:let in|admitted)|arrive) (?:(?:over|back|there) )?at"
     r"|(?:get into|enter) (?:the )?(?:venue|stage|hall) at"
     r"|(?:let|admit) (?:me|us) (?:in (?:(?:over|back) )?at|into|to)|admission (?:at|to)|doors? (?:at|of))"
@@ -185,23 +213,60 @@ def time_relation(message, start, end):
     return relation
 
 
-def exact_capacity(message, venue_labels):
+def capacity_venue_scope(prefix: str, venue_names: dict[str, str]) -> tuple[str | None, str]:
+    """Parse a leading location or change-of-plan clause independently of bag syntax."""
+    spans = named_spans(prefix, venue_names)
+    for start, end, destination in spans:
+        lead = re.sub(r"^(?:and|but|so) ", "", prefix[:start])
+        tail = prefix[end:]
+        change_of_plan = r"(?:change of plans?|new plan|actually|instead|for a change|on second thought|i ve changed my mind)"
+        condition = r"(?:if|what if|suppose|assuming|say)"
+        subject = r"(?:i|we)(?: (?:am|are|m|re|ll|will|would|were|decide to|plan to))?"
+        movement = (r"(?:go(?:ing)?|head(?:ing|ed)?|switch(?:ing)?|mov(?:e|ing)|"
+                    r"end(?:ing)? up|wind(?:ing)? up|stop(?:ping)? by)")
+        location = (
+            rf"(?:(?:{change_of_plan}) )?(?:(?:{condition}) )?"
+            rf"(?:(?:{subject}) )?(?:(?:{movement})(?: (?:over|back|straight))? )?(?:at|in|into|inside|to|for) "
+        )
+        alternatives = "|".join(
+            re.escape(normalize(name)) for identity, name in venue_names.items() if identity != destination
+        )
+        replace_old = rf"(?:instead of (?:the )?(?:{alternatives}) )?" if alternatives else ""
+        destination_clause = rf"(?:{condition} )?(?:it(?: is| s| will be)|(?:the|our) destination is) "
+        if not re.fullmatch(
+            rf"{replace_old}(?:{location}|{destination_clause}|{change_of_plan} |{condition} )(?:the )?", lead
+        ):
+            continue
+        if alternatives:
+            tail = re.sub(rf"^ instead of (?:the )?(?:{alternatives})(?= |$)", "", tail)
+        if re.match(r" (?:or|and|rather than)\b", tail):
+            continue
+        tail = re.sub(r"^ (?:instead|this time|after all|now)\b", "", tail)
+        return destination, tail.strip()
+    return None, prefix
+
+
+def exact_capacity(message: str, venue_names: dict[str, str]) -> tuple[float | None, str | None]:
     """Accept a single quantity only in a supported capacity statement or question."""
     amounts = list(VOLUME.finditer(message))
     if len(amounts) != 1:
-        return None
+        return None, None
     amount = amounts[0]
     raw_before, raw_after = message[:amount.start()].rstrip(), message[amount.end():].strip()
     if (raw_before.endswith(("-", "−", "/", ".")) or re.search(r"[0-9],$", raw_before)
             or re.match(r"[-−/]", raw_after) or re.search(r"[+±~≈≠≤≥<>=]", raw_before + raw_after)):
-        return None
+        return None, None
     raw_after = re.sub(r"\b(?:on\s+)?[0-9]{4}-[0-9]{2}-[0-9]{2}[.!?]*$", "", raw_after, flags=re.I)
     before, after = normalize(raw_before), normalize(raw_after)
     after = re.sub(r"\b(?:on )?(?:today|tomorrow|yesterday|" + "|".join(WEEKDAYS) + r")$", "", after).strip()
-    for label in venue_labels:
+    destination, before = capacity_venue_scope(before, venue_names)
+    for identity, label in venue_names.items():
         venue = re.escape(normalize(label))
-        before = re.sub(rf"^(?:at|in|inside) (?:the )?{venue}(?: |$)", "", before)
-        after = re.sub(rf"(?:^| )(?:at|in|inside|into|to) (?:the )?{venue}$", "", after).strip()
+        suffix = re.search(rf"(?:^| )(?:at|in|inside|into|to) (?:the )?{venue}$", after)
+        if suffix:
+            if destination is not None and identity != destination:
+                return None, None
+            after = after[:suffix.start()].strip()
     before = re.sub(r"^(?:here|there)(?: |$)", "", before)
     after = re.sub(r"(?:^| )(?:here|there)$", "", after).strip()
     if re.fullmatch(
@@ -214,7 +279,8 @@ def exact_capacity(message, venue_labels):
     elif re.fullmatch(
         r"(?:(?:can|could|may|should) (?:i|we) (?:bring|take|carry|use|have)"
         r"|is it (?:ok|okay|allowed|permitted|fine) to (?:bring|take|carry)"
-        r"|(?:what|how) about|is|are|would|i (?:have|own|am bringing))?(?: ?(?:my|our|the|a|an))?"
+        r"|(?:will|would|do) they (?:allow|accept|permit|let (?:me|us) (?:bring|take|carry))"
+        r"|(?:what|how) about|is|are|would|i (?:have(?: got)?|ve got|own|am bringing))?(?: ?(?:my|our|the|a|an))?"
         r"(?: ?(?:small|large|compact|regular|standard))?", before
     ) and re.match(rf"{CAPACITY_BAG}\b", after):
         allowed = bool(re.fullmatch(
@@ -228,7 +294,7 @@ def exact_capacity(message, venue_labels):
             ))
         )
     value = float(amount[1])
-    return value if allowed and value > 0 else None
+    return (value if allowed and value > 0 else None), destination
 
 
 def resolve(message, snapshot, context):
@@ -260,7 +326,8 @@ def resolve(message, snapshot, context):
         departure_times.append(value)
     volumes = list(VOLUME.finditer(message))
     capacity_mentioned = bool(volumes or VOLUME_UNIT.search(message))
-    volume = exact_capacity(message, [snapshot["venues"][venue] for venue in venues]) if capacity_mentioned else None
+    venue_names = {venue: snapshot["venues"][venue] for venue in venues}
+    volume, capacity_venue = exact_capacity(message, venue_names) if capacity_mentioned else (None, None)
     bag = re.search(r"\b(back\s?packs?|rucksacks?|bags?|handbags?|purses?|totes?|a[34])\b", text)
     bag_policy = re.search(r"\b(?:what (?:can i|i can|may i) (?:bring|carry|take)"
                            r"|what (?:items|belongings) (?:are allowed|can i bring)"
@@ -315,6 +382,8 @@ def resolve(message, snapshot, context):
             selections = [act for act in option_ids if text in normalize(snapshot["acts"][act]).split()]
             if len(selections) == 1:
                 acts, candidates = selections, []
+    if capacity_venue and (kind == "bags" or kind is None):
+        venues = [capacity_venue]
     bag_name = bag[0] if bag else ""
     bag_topic = carried.get("bag_topic")
     if kind is None and capacity_mentioned:
@@ -579,7 +648,7 @@ class Decision:
                 context["bag_topic"] = req["bag"]
             rules = await self.exact("bags", venue=venue)
             if not rules:
-                self.stop("unknown", f"The current records don’t establish bag rules at {label}.", context=context)
+                self.stop("unknown", f"The current records don’t establish bag rules at {label}.", provenance, context)
             rule = self.one(rules, ("backpacks", "max_backpack_litres", "hand_carried_a4"), f"bag rules at {label}")
             if req["bag_policy"]:
                 if not rule["backpacks"]:
@@ -590,7 +659,7 @@ class Decision:
                     summary = f'{label} allows backpacks up to {rule["max_backpack_litres"]} litres.'
                 return self.result("answer", summary, [*provenance, rule], context)
             return self.bags(rule, provenance, context)
-        gate = await self.gate(venue, context=context)
+        gate = await self.gate(venue, context=context, provenance=provenance)
         cutoff = gate["last_entry"]
         times = req["times"]
         ambiguous_clock = re.search(
@@ -631,11 +700,11 @@ class Decision:
                         ("minutes",), f'a walk from {self.snapshot["venues"][origin]} '
                         f'to {self.snapshot["venues"][venue]}')
 
-    async def gate(self, venue, *, context=None):
+    async def gate(self, venue, *, context=None, provenance=()):
         records = await self.exact("entry", venue=venue)
         label = self.snapshot["venues"][venue]
         if not records:
-            self.stop("unknown", f"The current records don’t establish last entry at {label}.", context=context)
+            self.stop("unknown", f"The current records don’t establish last entry at {label}.", provenance, context)
         return self.one(records, ("last_entry", "inclusive"), f"last entry at {label}")
 
     async def transfer(self, direction):
@@ -653,9 +722,10 @@ class Decision:
         if not routes:
             start_name, end_name = (self.snapshot["venues"][key] for key in (origin, venue))
             self.stop("unknown", f"I can’t determine whether you’ll make last entry. The current records "
-                      f"don’t establish the walking time from {start_name} to {end_name}.", context=context)
+                      f"don’t establish the walking time from {start_name} to {end_name}.",
+                      [row for row in sets if row], context)
         route = self.one(routes, ("minutes",), "the walking time for that direction")
-        gate = await self.gate(venue)
+        gate = await self.gate(venue, context=context, provenance=[second] if second else ())
         if req["invalid_time"] or len(req["times"]) > 1 or (req["times"] and not explicit):
             self.stop("clarify", "What time would you leave? Include AM or PM if needed.")
         if not explicit and (first is None or DEPARTURE.search(req["message"].lower())):
