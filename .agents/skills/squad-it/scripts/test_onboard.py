@@ -59,6 +59,38 @@ class Startup(unittest.TestCase):
             with self.assertRaises(ValueError):
                 onboard.package(self.brief, self.config, self.root, self.action)
 
+    def test_first_launch_requests_michael_once(self):
+        roles = [dict(name="sample-" + r, agent="codex", cwd=str(self.root), terminal_id=r,
+                      workspace_id="w9", pane_id="w9:" + r) for r in start.ROLES]
+        calls = []
+        target = self.root / "requested-action.json"
+
+        def fake(*args):
+            if args[:2] == ("workspace", "list"):
+                return dict(workspaces=[dict(workspace_id="w9")])
+            if args[:2] == ("agent", "list"):
+                return dict(agents=roles)
+            if args[:2] == ("agent", "get"):
+                return dict(agent=dict(**roles[0], agent_status="idle", state_change_seq=4,
+                                       completion_seq=5 if calls else 3))
+            self.assertEqual(args[:3], ("agent", "prompt", "sample-michael"))
+            calls.append(args[-1])
+            (self.root / ".squad/board-action.json").write_text(json.dumps(self.plan))
+
+        def output(args, **kwargs):
+            if args[0] == "git":
+                return str(self.root)
+            return "Board ready\nBOARD_READY_fixed\n"
+
+        with patch.dict(os.environ, HERDR_ENV="1"), patch.object(start, "herdr", fake), patch.object(
+            start.subprocess, "check_output", side_effect=output
+        ), patch.object(start.secrets, "token_hex", return_value="fixed"):
+            start.launch(self.brief, self.file, target)
+            start.launch(self.brief, self.file, target)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(target.read_text()), self.plan)
+        self.assertTrue((self.root / "SAMPLE-Board.zip").is_file())
+
     def test_two_starts(self):
         agents, workspaces = [], []
         def fake(*args):

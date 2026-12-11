@@ -1,6 +1,9 @@
 """Idempotent Herdr onboarding for a verified project and its private registry."""
 import argparse
 import fcntl
+import hashlib
+import secrets
+import time
 import json
 import os
 from pathlib import Path
@@ -53,13 +56,6 @@ def launch(brief, private_config, action):
         state = json.loads(registry.read_text()) if registry.exists() else dict(identity=identity, roles={})
         if state["identity"] != identity:
             raise ValueError("Use a separate registry for every project")
-        import hashlib
-        version = hashlib.sha256((SKILL / "scripts/board.js").read_bytes() + action.read_bytes()).hexdigest()
-        if state.get("board") != plan or state.get("version") != version or not (base / (plan["projectKey"] + "-Board.zip")).exists():
-            print("Administrator helper", package(brief, cfg, base, action))
-            state["board"] = plan
-            state["version"] = version
-            atomic(registry, state)
         current = herdr("workspace", "list")["workspaces"]
         agents = {a.get("name"): a for a in herdr("agent", "list")["agents"] if a.get("name")}
         existing = [agents[name] for name in names.values() if name in agents]
@@ -99,6 +95,55 @@ def launch(brief, private_config, action):
                           "--", "--no-daemon", "--cd", str(root), "--sandbox", "workspace-write",
                           "--ask-for-approval", "on-request", "--no-alt-screen")["agent"]
             state["roles"][role] = dict(pane=a["pane_id"], terminal=a["terminal_id"], name=name)
+            atomic(registry, state)
+        if not action.exists() or state.get("board_request"):
+            # A new project has no action yet. Ask its own Michael exactly once.
+            target = root / ".squad" / "board-action.json"
+            target.parent.mkdir(mode=0o700, exist_ok=True)
+            if "board_request" not in state:
+                if target.exists():
+                    raise RuntimeError("Reconcile the existing board action first")
+                marker = "BOARD_READY_" + secrets.token_hex(8)
+                manager = herdr("agent", "get", names["michael"])["agent"]
+                if manager["agent_status"] not in ("idle", "done"):
+                    raise RuntimeError("Coordinator is not available for onboarding")
+                if manager["terminal_id"] != state["roles"]["michael"]["terminal"]:
+                    raise RuntimeError("Coordinator terminal changed")
+                state["board_request"] = dict(marker=marker, before=manager.get("state_change_seq", 0))
+                atomic(registry, state)
+                prompt = (f"$squad-it {brief} — You are Michael. Read roles/michael.md in the skill. "
+                          "The startup reconciler is already running. Do not start it again or dispatch work. "
+                          "Verify the approved brief, project and workflow. Write .squad/board-action.json only. "
+                          "Use projectKey, projectId, columns, action add-missing-columns and allowDelete false. "
+                          "Do not contact Jira or external services. End the final reply with " + marker +
+                          " alone on the final line if ready. Do not put the marker in a file.")
+                herdr("agent", "prompt", names["michael"], prompt)
+            request = state["board_request"]
+            for _ in range(120):
+                manager = herdr("agent", "get", names["michael"])["agent"]
+                if manager["terminal_id"] != state["roles"]["michael"]["terminal"]:
+                    raise RuntimeError("Coordinator terminal changed")
+                if manager["agent_status"] == "blocked":
+                    raise RuntimeError("Reconcile the blocked coordinator. Do not resend.")
+                if (manager["agent_status"] in ("idle", "done") and
+                        manager.get("completion_seq", 0) > request["before"] and target.is_file()):
+                    out = subprocess.check_output(["herdr", "agent", "read", names["michael"],
+                                                   "--lines", "25"], text=True, timeout=10)
+                    if request["marker"] in [line.strip().removeprefix("• ") for line in out.splitlines()]:
+                        if target.is_symlink() or target.resolve().parent.parent != root:
+                            raise ValueError("Unexpected action path")
+                        if action.resolve() != target.resolve():
+                            atomic(action, json.loads(target.read_text()))
+                        state.pop("board_request")
+                        break
+                time.sleep(2)
+            else:
+                raise RuntimeError("Reconcile the existing action, do not blindly resubmit")
+        version = hashlib.sha256((SKILL / "scripts/board.js").read_bytes() + action.read_bytes()).hexdigest()
+        if state.get("board") != plan or state.get("version") != version or not (base / (plan["projectKey"] + "-Board.zip")).exists():
+            print("Administrator helper", package(brief, cfg, base, action))
+            state["board"] = plan
+            state["version"] = version
             atomic(registry, state)
         print("Verified workspace", state["workspace"], "roles", ", ".join(state["roles"]))
 
