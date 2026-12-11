@@ -331,6 +331,28 @@ def exact_capacity(message: str, venue_names: dict[str, str]) -> tuple[float | N
     return (value if allowed and value > 0 else None), destination
 
 
+def performer_arrival(text, names):
+    """Recognize a named performer as the subject of an arrival expression."""
+    if re.search(
+        r"\b(?:(?:can|could|may|will|would|do) (?:i|we) (?:still )?"
+        r"(?:enter|get in(?:to)?|show up|arrive|turn up|roll up|make it inside)"
+        r"|(?:let|admit|wave) (?:me|us))\b", text,
+    ):
+        return None
+    for _, end, _ in named_spans(text, names):
+        suffix = text[end:]
+        if re.match(
+            r" (?:(?:will|would|can|might|is|be|normally|usually|actually|scheduled to|due to|expected to) )*"
+            r"(?:arriv(?:e|es|ing)|(?:show(?:s|ing)?|turn(?:s|ing)?|roll(?:s|ing)?) up)\b", suffix
+        ):
+            return ("set" if re.match(
+                r" (?:(?:will|would|can|might|is|be|normally|usually|actually|scheduled to|due to|expected to) )*"
+                r"(?:arriv(?:e|es|ing)|(?:show(?:s|ing)?|turn(?:s|ing)?|roll(?:s|ing)?) up)"
+                r"(?: (?:directly|live))? (?:on|onto|to) (?:the )?stage\b", suffix
+            ) else "clarify")
+    return None
+
+
 def resolve(message, snapshot, context, *, advisory_kind=None):
     text = normalize(message)
     try:
@@ -399,8 +421,11 @@ def resolve(message, snapshot, context, *, advisory_kind=None):
     elif len(venues) == 2 and re.search(r"\b(walk|walking|transfer)\b", text):
         kind = "walk"
     elif ENTRY.search(text):
-        kind = "entry"
-    elif acts or re.search(r"\b(playing|play|set|starts?|ends?|schedule|moved|on stage)\b", text):
+        performer = performer_arrival(text, {act: snapshot["acts"][act] for act in acts})
+        if performer == "clarify":
+            return {"error": "Are you asking when the act performs, or checking visitor entry?"}
+        kind = performer or "entry"
+    elif acts or re.search(r"\b(playing|play|set(?! aside\b)|starts?|ends?|schedule|moved|on stage)\b", text):
         kind = "set"
     else:
         kind = advisory_kind
@@ -507,6 +532,23 @@ ADVISORY_CUES = {
 }
 
 
+ADVISORY_CLAUSE_BOUNDARY = re.compile(
+    r"[!?;\n]+|(?:[.,]|\b(?:but|however|instead)\b)\s*"
+    r"(?=(?:what|when|where|why|how|is|are|can|could|would|will|do|does)\b)", re.I,
+)
+
+
+def dismissed_cue(message, start, end):
+    prefix = normalize(ADVISORY_CLAUSE_BOUNDARY.split(message[:start])[-1])
+    suffix = normalize(ADVISORY_CLAUSE_BOUNDARY.split(message[end:])[0])
+    return bool(
+        re.search(r"\b(?:ignore|forget|skip|disregard|drop|set aside|leave aside|never mind)\b"
+                  r"|\b(?:not|no longer) (?:asking|interested|concerned)\b", prefix)
+        or re.search(r"\bnot (?:about )?(?:the )?$", prefix + " ")
+        or re.search(r"\b(?:is (?:irrelevant|beside the point|not relevant|not what i m asking about)|doesn t matter)\b", suffix)
+    )
+
+
 def apply_intent_proposal(proposal, message, snapshot, context, request):
     """Check the proposal before rerouting through the same deterministic resolver."""
     if proposal is None:
@@ -538,10 +580,9 @@ def apply_intent_proposal(proposal, message, snapshot, context, request):
         return request, "invalid"
     text = normalize(message)
     compatible = {label for label, pattern in ADVISORY_CUES.items() if pattern.search(text)}
-    cue_start, _, cue = slots["cue"][0]
-    cue_prefix = normalize(message[:cue_start])
+    cue = slots["cue"][0][2]
     if (compatible != {kind} or not ADVISORY_CUES[kind].fullmatch(normalize(cue))
-            or re.search(r"\b(?:not|ignore|forget|skip) (?:about |the )?$", cue_prefix + " ")):
+            or any(dismissed_cue(message, start, end) for values in slots.values() for start, end, _ in values)):
         return request, "incompatible"
     proposed = resolve(message, snapshot, context, advisory_kind=kind)
     if request.get("kind") is not None or proposed.get("kind") != kind or proposed["day"] != request["day"]:

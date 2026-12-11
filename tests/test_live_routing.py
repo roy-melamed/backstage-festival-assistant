@@ -85,6 +85,24 @@ class LiveRouting(unittest.IsolatedAsyncioTestCase):
                     if provider:
                         provider.interpret.assert_not_awaited()
 
+    async def test_performer_schedule_and_visitor_arrival_keep_distinct_subjects(self):
+        for message, expected, prefix in (
+            ("When does Glass Harbor show up on stage?", "U03", "Glass Harbor plays"),
+            ("What time will Glass Harbor arrive on the stage?", "U03", "Glass Harbor plays"),
+            ("Can I show up at Glasshouse at eight forty-five pm while Glass Harbor is on stage?",
+             "V04", "Yes."),
+            ("Can I enter Glasshouse at 20:45 if Glass Harbor is arriving?", "V04", "Yes."),
+        ):
+            with self.subTest(message=message):
+                provider = Provider({"kind": "entry", "spans": []})
+                output = await self.turn(message, provider)
+                self.assertTrue(output["answer"]["message"].startswith(prefix), output["answer"]["message"])
+                self.assertEqual([row["id"] for row in output["answer"]["sources"]], [expected])
+                provider.interpret.assert_not_awaited()
+        output = await self.turn("When does Glass Harbor arrive at Glasshouse?", None)
+        self.assertEqual(output["answer"]["state"], "clarify")
+        self.assertEqual(output["answer"]["sources"], [])
+
     async def test_valid_proposal_routes_normal_api_and_keeps_context(self):
         question = "What's the door situation at Glasshouse today?"
         provider = Provider(proposal(question, venue="Glasshouse", day="today"))
@@ -176,10 +194,28 @@ class LiveRouting(unittest.IsolatedAsyncioTestCase):
         wrong_day = await self.turn(relative, Provider(proposal(relative, venue="Glasshouse", day="Saturday")))
         self.assertEqual(wrong_day["interpretation"], "incompatible")
         self.assertEqual(wrong_day["answer"]["sources"], [])
-        negated = "Ignore the door situation at Glasshouse. Is there a taxi?"
-        ignored = await self.turn(negated, Provider(proposal(negated, venue="Glasshouse")))
-        self.assertEqual(ignored["interpretation"], "incompatible")
-        self.assertEqual(ignored["answer"]["sources"], [])
+        for negated in (
+            "Ignore the door situation at Glasshouse. Is there a taxi?",
+            "Forget about the door situation at Glasshouse. Is there a taxi?",
+            "Please disregard, for the moment, the door situation at Glasshouse. Is there a taxi?",
+            "Set aside for now any questions about the door situation at Glasshouse. What about taxis?",
+            "The door situation at Glasshouse is beside the point. Is there a taxi?",
+        ):
+            with self.subTest(negated=negated):
+                store = ProviderStore()
+                ignored = await self.turn(negated, Provider(proposal(negated, venue="Glasshouse")), store)
+                self.assertEqual(ignored["interpretation"], "incompatible")
+                self.assertEqual(ignored["answer"]["state"], "clarify")
+                self.assertEqual(ignored["answer"]["sources"], [])
+                self.assertEqual(store.rank_vectors, [])
+
+        for question in (
+            "Forget about taxis. What's the door situation at Glasshouse?",
+            "Forget about taxis, what is the door situation at Glasshouse?",
+        ):
+            active = await self.turn(question, Provider(proposal(question, venue="Glasshouse")))
+            self.assertEqual(active["interpretation"], "accepted")
+            self.assertEqual([row["id"] for row in active["answer"]["sources"]], ["V04"])
 
     async def test_timing_errors_quota_and_keyword_fallback(self):
         question = "What's the door situation at Glasshouse?"
