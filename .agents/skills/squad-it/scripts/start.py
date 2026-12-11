@@ -139,7 +139,9 @@ def launch(brief, private_config, action):
                 time.sleep(2)
             else:
                 raise RuntimeError("Reconcile the existing action, do not blindly resubmit")
-        version = hashlib.sha256((SKILL / "scripts/board.js").read_bytes() + action.read_bytes()).hexdigest()
+        receipt = action.with_name("board-categories.json")
+        version = hashlib.sha256((SKILL / "scripts/board.js").read_bytes() + action.read_bytes()
+                                 + (receipt.read_bytes() if receipt.is_file() else b"")).hexdigest()
         if state.get("board") != plan or state.get("version") != version or not (base / (plan["projectKey"] + "-Board.zip")).exists():
             print("Administrator helper", package(brief, cfg, base, action))
             state["board"] = plan

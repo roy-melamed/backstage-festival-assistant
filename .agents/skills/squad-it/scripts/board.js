@@ -17,11 +17,11 @@
   const view = panel.attachShadow({mode:'open'});
   const status = document.createElement('div');
   const button = document.createElement('button');
-  panel.style.cssText='position:fixed;left:18px;bottom:20px;z-index:2147483646;width:310px';
+  panel.style.cssText='position:fixed;right:18px;bottom:60px;z-index:2147483646;width:310px';
   status.style.cssText='background:#10284a;color:white;border-radius:10px 10px 0 0;padding:14px;font:14px/1.5 system-ui;white-space:pre-line';
   button.style.cssText='width:100%;background:#1464d4;color:white;padding:12px;border:0;border-radius:0 0 10px 10px;cursor:pointer;font:bold 14px system-ui';
   button.textContent='Run Michael’s board setup';
-  status.textContent='Michael v4 · '+p.projectKey+'\nCheck Agents and add missing workflow columns. Existing work stays intact.';
+  status.textContent='Michael v5 · '+p.projectKey+'\nVerify columns and correct categories only for this setup’s project statuses. No cards will move.';
   view.append(status,button);
   document.body.append(panel);
   async function read(url) {
@@ -36,19 +36,80 @@
     const who=await read('/rest/api/3/myself');
     if(who.accountId!==p.account || !who.active)throw Error('Open this board as Agents. No other account is allowed.');
   }
+  const categories = new Map([
+    ...['Code Review','Ready For Testing','Testing','QA Failed','Evidence Review','Approved'].map(n=>[n,'IN_PROGRESS']),
+    ...['Deployed to Production','Removed from MVP','Demo verified'].map(n=>[n,'DONE'])
+  ]);
+  const confirmed = new Map(Object.entries(p.confirmedIds || {}));
   async function audit() {
     const [config,types]=await Promise.all([read(agile+'/configuration'),read(project+'/statuses')]);
     const cols=config.columnConfig?.columns;
     const list=types.find(t=>t.name==='Task')?.statuses;
     if(!cols?.length || !list?.length)throw Error('Cannot confirm board or Task workflow.');
-    const missing=[],check=[];
+    const missing=[],check=[],mapped=new Map();
     for(const n of p.columns){
       const c=cols.filter(x=>name(x.name)===name(n));
       const s=list.filter(x=>name(x.name)===name(n));
       if(!c.length&&!s.length)missing.push(n);
       else if(c.length!==1||s.length!==1||!c[0].statuses.some(x=>String(x.id)===String(s[0].id)))check.push(n);
+      else mapped.set(n,s[0]);
     }
-    return {missing,check,order:cols.map(x=>x.name)};
+    return {missing,check,mapped,order:cols.map(x=>x.name)};
+  }
+  // Local markers can only stop a write. They never confer authority to edit.
+  const prefix='squad-it:board:'+p.projectId+':'+id+':';
+  const pending=n=>localStorage.getItem(prefix+n)!==null;
+  function reserve(n){
+    if(pending(n))throw Error('Still awaiting Jira confirmation for '+n+'. Read-only check.');
+    localStorage.setItem(prefix+n,'pending');
+  }
+  const clearPending=n=>localStorage.removeItem(prefix+n);
+  async function reconcile(current) {
+    const selected=[];
+    for(const [n,row] of current.mapped){
+      if(!categories.has(n))continue;
+      const key=String(row.id);
+      if(confirmed.get(n)===key && /^[0-9]+$/.test(key))selected.push([n,key]);
+    }
+    if(!selected.length)return;
+    const url='/rest/api/3/statuses';
+    const query=new URLSearchParams(selected.map(([,key])=>['id',key]));
+    async function differences(){
+      const rows=await read(url+'?'+query);
+      const changes=[];
+      for(const [n,key] of selected){
+        const match=rows.filter(x=>String(x.id)===key);
+        const r=match[0];
+        if(match.length!==1 || r.name!==n || r.scope?.type!=='PROJECT' ||
+           String(r.scope.project?.id)!==p.projectId)throw Error('Cannot verify project scope for '+n+'. Stopped.');
+        if(r.statusCategory===categories.get(n))continue;
+        if(r.statusCategory!=='TODO')throw Error('Unexpected category for '+n+'. Stopped.');
+        changes.push({id:key,name:n,description:r.description??'',statusCategory:categories.get(n)});
+      }
+      return changes;
+    }
+    const statuses=await differences();
+    if(!statuses.length){
+      for(const [n] of selected)clearPending('category:'+n);
+      return;
+    }
+    for(const {name:n} of statuses){
+      if(pending('category:'+n))throw Error('Still awaiting category confirmation for '+n+'. Read-only check.');
+    }
+    status.textContent='Michael v5 · Checking '+statuses.length+' category corrections…';
+    await account();
+    sameBoard();
+    for(const {name:n} of statuses)reserve('category:'+n);
+    const response=await fetch(url,{method:'PUT',redirect:'error',headers:{Accept:'application/json','Content-Type':'application/json'},body:JSON.stringify({statuses})});
+    if(response.status!==204)throw Error('Jira returned '+response.status+' updating project categories. No card changes requested.');
+    for(let i=0;i<6;i++){
+      await delay(1000);
+      if(!(await differences()).length){
+        for(const [n] of selected)clearPending('category:'+n);
+        return;
+      }
+    }
+    throw Error('Category update not confirmed. Stopped before retry.');
   }
   const buttons='button,[role="button"]';
   let picked=null, waiting=null;
@@ -173,7 +234,7 @@
     }
     if(!dialog.isConnected)return;
     if(!selected())throw Error('Jira did not retain the selected option. No save attempted.');
-    const category=/^(approved|deployed to production|removed from mvp|demo verified|done)$/i.test(n)?'Done':'In Progress';
+    const category=categories.get(n)==='DONE'?'Done':'In Progress';
     const controls=find(dialog,'[role=combobox],select').filter(c=>c!==field && !c.contains(field));
     if(/category/i.test(dialog.textContent)&&controls.length===1){
       const box=controls[0];
@@ -240,30 +301,50 @@
     if(s.key!==p.projectKey||String(s.id)!==p.projectId||String(b.location?.projectId)!==p.projectId||b.location?.projectKey!==p.projectKey)throw Error('Unexpected project. Stopped.');
     if(!permissions.permissions.ADMINISTER_PROJECTS?.havePermission)throw Error('Agents needs the Administrator role in '+p.projectKey+' only.');
     let current=await audit();
+    for(const [n,key] of confirmed){
+      if(String(current.mapped.get(n)?.id)!==key)throw Error('Saved ID or mapping changed for '+n+'. No changes made.');
+    }
+    for(const n of p.columns){
+      if(pending('column:'+n)){
+        if(!current.mapped.has(n))throw Error('Still awaiting '+n+' and its mapping. Read-only check.');
+        clearPending('column:'+n);
+      }
+    }
     for(const n of p.columns){
       if(!current.missing.includes(n))continue;
       status.textContent='Michael · '+p.projectKey+'\nAdding '+n+'…';
       await account();
       current=await audit();
       if(!current.missing.includes(n))continue;
+      reserve('column:'+n);
       await add(n);status.textContent='Michael · Verifying '+n+' in Jira…';
-      for(let tick=0;tick<10;tick++){
+      for(let tick=0;tick<20;tick++){
         await delay(1200);current=await audit();
         if(!current.missing.includes(n)&&!current.check.includes(n))break;
       }
-      if(current.missing.includes(n)||current.check.includes(n))throw Error('Jira did not confirm '+n+' and its mapping. Stopped before retry. Send the visible board result.');
+      if(current.missing.includes(n)||current.check.includes(n))throw Error('Jira did not confirm '+n+' and its mapping. Stopped before retry.');
+      clearPending('column:'+n);
+      confirmed.set(n,String(current.mapped.get(n).id));
     }
     current=await audit();
     if(current.check.length||current.missing.length)throw Error('Check mapping for '+current.check.concat(current.missing).join(', '));
+    await reconcile(current);
+    current=await audit();
+    if(current.check.length||current.missing.length)throw Error('Board changed. Check mappings again.');
+    const mismatches=[...current.mapped].filter(([n,r])=>categories.has(n)&&
+      name(r.statusCategory?.name)!==(categories.get(n)==='DONE'?'done':'in progress')).map(([n])=>n);
     const ordered=current.order.map(name).join('|')===p.columns.map(name).join('|');
-    status.textContent='Michael · '+p.projectKey+'\nVerified '+p.columns.length+' columns and Task mappings. '+(ordered?'Order verified.':'Order differs. Send the column header row.');
+    status.textContent='Michael · '+p.projectKey+'\nVerified '+p.columns.length+' columns and Task mappings. '+(ordered?'Order verified.':'Order differs.')+(mismatches.length?'\nCategories unconfirmed: '+mismatches.join(', '):' Categories verified.');
     button.textContent='Recheck board';
   }
   button.onclick=async()=>{
     if(button.disabled)return;
     button.disabled=true;
-    status.textContent='Michael v4 · checking project, account and board…';
-    try{await run()}catch(e){status.textContent='Michael · '+p.projectKey+'\n'+e.message;button.textContent='Check again'}
+    status.textContent='Michael v5 · checking project, account and board…';
+    try{
+      if(navigator.locks)await navigator.locks.request(prefix,run);
+      else await run();
+    }catch(e){status.textContent='Michael · '+p.projectKey+'\n'+e.message;button.textContent='Check again'}
     finally{button.disabled=false}
   };
 })();

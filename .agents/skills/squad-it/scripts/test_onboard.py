@@ -43,6 +43,19 @@ class Startup(unittest.TestCase):
             self.assertNotIn(b"personal", z.read("plan.js"))
             self.assertNotIn(b"FEST", z.read("plan.js"))
 
+    def test_category_receipt(self):
+        receipt = self.root / "board-categories.json"
+        report = dict(projectKey="SAMPLE", projectId="90001",
+                      categories={"Testing": "In Progress"}, confirmedIds={"Testing": "101"})
+        receipt.write_text(json.dumps(report))
+        with ZipFile(onboard.package(self.brief, self.config, self.root, self.action)) as z:
+            self.assertIn(b'"confirmedIds": {"Testing": "101"}', z.read("plan.js"))
+        for changes in (dict(projectId="7"), dict(confirmedIds={"Done": "5"}),
+                        dict(categories={"Testing": "Done"}), dict(confirmedIds={"Testing": "x"})):
+            receipt.write_text(json.dumps({**report, **changes}))
+            with self.assertRaises(ValueError):
+                onboard.package(self.brief, self.config, self.root, self.action)
+
     def test_refuse_changed_brief(self):
         self.brief.write_text("Different request")
         with self.assertRaises(ValueError):

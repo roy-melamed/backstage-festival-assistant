@@ -17,3 +17,9 @@ Use `$squad-it` with the absolute path of `docs/brief.md` for startup and handof
 ## Role definitions
 
 Before acting, read the assigned profile under `.agents/skills/squad-it/roles/` and the shared `SKILL.md`. Michael owns automatic board setup and continued dispatch. Jim specifies, Dwight designs and independently reviews, Ryan implements, and Pam verifies. Keep persistent workflow changes synchronized with the affected role definitions, reusable skill, configuration and tests in the same change. Never rely on chat history to initialize a new project.
+
+## Jira category verification
+
+Check Task mappings, column order and workflow categories separately. Treat Code Review through Approved as In Progress. Deployed to Production, Removed from MVP and Demo verified are Done. Preserve the original To Do, In Progress and Done statuses. A column name never approves an issue.
+
+Michael records the exact names and IDs of statuses added by this setup in a private `board-categories.json` beside the verified board action when resuming a partial run. Verify the assigned turn, project and receipt before packaging. Reconcile only those IDs or additions confirmed during this run. Read each status back from Jira and require its exact name, ID, project scope and mapping before correcting a default To Do category. Never modify shared statuses, move cards or repeat an uncertain write. Recheck the board and the available transitions after saving. Report missing access or an order discrepancy once and continue eligible work. After an uncertain save, keep a per-board pending marker across reloads and make subsequent checks read-only for that operation until Jira confirms the result. A marker alone grants no authority to edit.
