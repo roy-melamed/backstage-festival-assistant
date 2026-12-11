@@ -4,6 +4,7 @@ from datetime import date, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from .corpus import bag_claims, clock, entry_policy_supported, instant, normalize, walk_evidence_supported
+from .providers import INTENTS, SLOT_TYPES
 
 
 def named_spans(text, names):
@@ -110,19 +111,33 @@ DEPARTURE = re.compile(
 )
 ENTRY = re.compile(
     r"\b(?:enter|entry|admission|admitted|arriv(?:e|al|ing)|cut ?off|get in(?:to)?"
-    r"|let (?:me|us|people) in|let (?:in|inside)|stop admitting|doors? (?:clos(?:e|es|ing)|shut)"
+    r"|let (?:me|us|people|visitors) (?:in|inside|through)|let (?:in|inside)|stop admitting"
+    r"|wave (?:me|us|people) through|get through (?:the )?(?:door|doors|gate|gates)"
+    r"|make it inside|latest (?:i|we) can show up|(?:show(?:ing)?|turn(?:ing)?|roll(?:ing)?) up|doors? (?:clos(?:e|es|ing)|shut)"
     r"|doors?(?: .{0,48})? (?:be|still) open|last chance to get in|too late)\b"
 )
 VOLUME = re.compile(r"(?<![\w.,+~−-])([0-9]{1,5}(?:\.[0-9]{1,3})?)\s*-?\s*(?:lit(?:re|er)s?|l)\b", re.I)
 VOLUME_UNIT = re.compile(r"\blit(?:re|er)s?\b|(?:\d|\b)l\b", re.I)
-CAPACITY_SUBJECT = r"(?:it|mine|this one|that one|my one|my (?:back ?pack|rucksack|bag)|the (?:back ?pack|rucksack|bag))"
-CAPACITY_BAG = r"(?:back ?packs?|rucksacks?|bags?|handbags?|purses?|totes?|ones?)"
+CAPACITY_SUBJECT = r"(?:it|mine|this one|that one|my one|(?:my|the) (?:back ?pack|rucksack|daypack|knapsack|pack|bag))"
+CAPACITY_BAG = r"(?:back ?packs?|rucksacks?|daypacks?|knapsacks?|packs?|bags?|handbags?|purses?|totes?|ones?)"
 CAPACITY_ALLOWED = r"(?:allowed|ok|okay|acceptable|fine|permitted)"
 CAPACITY_RELATION = (
     r"(?:is|s|holds?|fits?|takes?|has(?: a capacity of)?|carries|comes in at"
     r"|(?:is|s) (?:rated|listed)(?: for| as| at)?)"
 )
-BACKPACKS = {"backpack", "backpacks", "back pack", "back packs", "rucksack", "rucksacks"}
+BACKPACKS = {"backpack", "backpacks", "back pack", "back packs", "rucksack", "rucksacks",
+             "pack", "packs", "daypack", "daypacks", "knapsack", "knapsacks"}
+HOUR_WORDS = "twelve one two three four five six seven eight nine ten eleven".split()
+MINUTE_WORDS = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+                "fifteen sixteen seventeen eighteen nineteen twenty").split()
+TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50}
+SPOKEN_CLOCK = re.compile(
+    r"\b(" + "|".join(HOUR_WORDS) + r") ((?:oh|o)[ -](?:"
+    + "|".join(HOUR_WORDS[1:10]) + r")|(?:"
+    + "|".join(MINUTE_WORDS[10:20]) + r")|(?:" + "|".join(TENS)
+    + r")(?:[ -](?:" + "|".join(HOUR_WORDS[1:10]) + r"))?)"
+    r"(?:\s*([ap]\.?m\.?|in the (?:morning|afternoon|evening)|at night|tonight))?\b", re.I,
+)
 CLOCK = re.compile(
     r"(?<![\w:])(?P<hour>\d{1,2})(?:(?P<separator>[:.])(?P<minute>\d{2}))?"
     r"\s*(?P<period>[ap]\.?m\.?|in the (?:morning|afternoon|evening)|at night|tonight)?(?![\w:])",
@@ -183,9 +198,26 @@ def clock_mentions(message):
         delta = {"quarter to": -15, "quarter past": 15, "half past": 30}[match[1].lower()]
         hour, minute = divmod((hour * 60 + delta) % 1440, 60)
         times.append((match.start(), match.end(), f"{hour:02}:{minute:02}"))
+    for match in SPOKEN_CLOCK.finditer(message):
+        if not match[3]:
+            if re.search(r"\b(?:at|by|after|before|around|exactly)$", normalize(message[:match.start()])):
+                invalid = True
+            continue
+        hour = HOUR_WORDS.index(match[1].lower())
+        period = re.sub(r"[. ]", "", match[3].lower())
+        hour += 12 if period not in {"am", "inthemorning"} else 0
+        words = normalize(match[2]).split()
+        if words[0] in {"oh", "o"}:
+            minute = HOUR_WORDS.index(words[1])
+        elif words[0] in TENS:
+            minute = TENS[words[0]] + (HOUR_WORDS.index(words[1]) if len(words) == 2 else 0)
+        else:
+            minute = MINUTE_WORDS.index(words[0])
+        times.append((match.start(), match.end(), f"{hour:02}:{minute:02}"))
     for match in re.finditer(r"\b(noon|midnight)\b", message, re.I):
         times.append((match.start(), match.end(), "12:00" if match[0].lower() == "noon" else "00:00"))
-    return sorted(times), invalid
+    return sorted((start, start + len(message[start:end].rstrip()), value)
+                  for start, end, value in times), invalid
 
 
 def time_relation(message, start, end):
@@ -202,7 +234,9 @@ def time_relation(message, start, end):
     )
     if re.search(r"\b(?:around|about|roughly|approximately|circa) (?:at|after|before|by)$", prefix):
         return "uncertain"
-    default = "exact" if not prefix or re.search(r"\b(?:at|exactly|precisely)$", prefix) else "uncertain"
+    default = "exact" if not prefix or re.search(
+        r"\b(?:at|exactly|precisely|show up|turn up|roll up|arrive|get there)$", prefix
+    ) else "uncertain"
     relation = next((kind for kind, pattern in modifiers if re.search(rf"\b(?:{pattern})$", prefix)), default)
     if re.match(r"(?:or later|onwards?|and after)\b", suffix):
         return "at_or_after" if relation in {"exact", "at_or_after"} else "uncertain"
@@ -297,7 +331,7 @@ def exact_capacity(message: str, venue_names: dict[str, str]) -> tuple[float | N
     return (value if allowed and value > 0 else None), destination
 
 
-def resolve(message, snapshot, context):
+def resolve(message, snapshot, context, *, advisory_kind=None):
     text = normalize(message)
     try:
         day = requested_day(message, text, snapshot, context)
@@ -328,11 +362,21 @@ def resolve(message, snapshot, context):
     capacity_mentioned = bool(volumes or VOLUME_UNIT.search(message))
     venue_names = {venue: snapshot["venues"][venue] for venue in venues}
     volume, capacity_venue = exact_capacity(message, venue_names) if capacity_mentioned else (None, None)
-    bag = re.search(r"\b(back\s?packs?|rucksacks?|bags?|handbags?|purses?|totes?|a[34])\b", text)
+    bag = re.search(r"\b(back\s?packs?|rucksacks?|daypacks?|knapsacks?|bags?|handbags?|purses?|totes?|a[34])\b", text)
+    if not bag and re.search(
+        r"\b(?:my|our|a|the|carry|bring|take|(?:litre|liter)s?|l) (?:small |large |day )?packs?\b"
+        r"|\bpacks? (?:allowed|permitted|policy|rules?|size|limit)\b", text,
+    ):
+        bag = re.search(r"\bpacks?\b", text)
     bag_policy = re.search(r"\b(?:what (?:can i|i can|may i) (?:bring|carry|take)"
                            r"|what (?:items|belongings) (?:are allowed|can i bring)"
                            r"|(?:bring|carry|take) (?:my |our )?(?:stuff|belongings|personal items)"
                            r"|hand luggage|baggage|personal items|carry in(?:to)?|bring belongings)\b", text)
+    explicit_bag_rule = bool(bag and not capacity_mentioned and (
+        re.search(r"\b(?:limit|limits|rules?|policy|restrictions?)\b", text)
+        or re.search(r"^are (?:[a-z]+ )*?(?:packs|backpacks|daypacks|rucksacks|knapsacks) "
+                     r"(?:allowed|permitted)\b", text)
+    ))
     names = {**{act: snapshot["acts"][act] for act in acts},
              **{venue: snapshot["venues"][venue] for venue in venues}}
     direction = directed_endpoints(text, names, acts=acts, departing=bool(departure)) if len(names) == 2 else []
@@ -359,7 +403,7 @@ def resolve(message, snapshot, context):
     elif acts or re.search(r"\b(playing|play|set|starts?|ends?|schedule|moved|on stage)\b", text):
         kind = "set"
     else:
-        kind = None
+        kind = advisory_kind
 
     candidates = []
     if not acts and not venues and kind != "walk":
@@ -449,8 +493,91 @@ def resolve(message, snapshot, context):
             "volume": volume,
             "bag": bag_name, "capacity_reply": capacity_mentioned and not bag,
             "message": message, "carried": carried,
-            "size_reply": size_reply, "bag_policy": bool(bag_policy and not bag),
+            "size_reply": size_reply, "bag_policy": explicit_bag_rule or bool((bag_policy or advisory_kind == "bags") and not bag
+                                                    and not capacity_mentioned),
             "departure_times": departure_times, "invalid_time": invalid_time}
+
+
+ADVISORY_CUES = {
+    "entry": re.compile(r"\b(?:door situation|door policy|gate situation|gate policy|last chance|access window)\b"),
+    "bags": re.compile(r"\b(?:carry in rules|personal effects|carry ons?|what i m carrying)\b"),
+    "set": re.compile(r"\b(?:stage slot|run of show|running order|appearance time)\b"),
+    "walk": re.compile(r"\b(?:on foot|foot route|footpath|hop on foot)\b"),
+    "transfer": re.compile(r"\b(?:doable|feasible|can i make both|enough time|connection)\b"),
+}
+
+
+def apply_intent_proposal(proposal, message, snapshot, context, request):
+    """Check the proposal before rerouting through the same deterministic resolver."""
+    if proposal is None:
+        return request, "missing"
+    if not isinstance(proposal, dict) or set(proposal) != {"kind", "spans"}:
+        return request, "invalid"
+    kind, spans = proposal["kind"], proposal["spans"]
+    if kind not in INTENTS or not isinstance(spans, list) or len(spans) > 7:
+        return request, "invalid"
+    if kind == "abstain":
+        return request, "abstained" if not spans else "invalid"
+    slots: dict[str, list[tuple[int, int, str]]] = {}
+    positions: set[int] = set()
+    for span in spans:
+        if not isinstance(span, dict) or set(span) != {"slot", "start", "end", "text"}:
+            return request, "invalid"
+        slot, start, end, value = (span[key] for key in ("slot", "start", "end", "text"))
+        if (slot not in SLOT_TYPES or type(start) is not int or type(end) is not int
+                or not 0 <= start < end <= len(message) or end - start > 128
+                or not isinstance(value, str) or value != message[start:end]
+                or not normalize(value) or positions.intersection(range(start, end))
+                or (start and message[start - 1].isalnum() and value[0].isalnum())
+                or (end < len(message) and message[end].isalnum() and value[-1].isalnum())):
+            return request, "invalid"
+        positions.update(range(start, end))
+        slots.setdefault(slot, []).append((start, end, value))
+    if (len(slots.get("cue", [])) != 1
+            or any(len(values) > (2 if slot in {"venue", "act"} else 1) for slot, values in slots.items())):
+        return request, "invalid"
+    text = normalize(message)
+    compatible = {label for label, pattern in ADVISORY_CUES.items() if pattern.search(text)}
+    cue_start, _, cue = slots["cue"][0]
+    cue_prefix = normalize(message[:cue_start])
+    if (compatible != {kind} or not ADVISORY_CUES[kind].fullmatch(normalize(cue))
+            or re.search(r"\b(?:not|ignore|forget|skip) (?:about |the )?$", cue_prefix + " ")):
+        return request, "incompatible"
+    proposed = resolve(message, snapshot, context, advisory_kind=kind)
+    if request.get("kind") is not None or proposed.get("kind") != kind or proposed["day"] != request["day"]:
+        return request, "incompatible"
+    acts, venues = proposed["acts"], proposed["venues"]
+    if ((kind in {"entry", "bags"} and (len(acts) + len(venues) != 1 or proposed["candidates"]))
+            or (kind == "set" and len(acts) + len(proposed["candidates"]) != 1)
+            or (kind in {"walk", "transfer"} and len(proposed["direction"]) != 2)
+            or (kind == "walk" and (acts or len(venues) != 2))):
+        return request, "incompatible"
+    for slot, identities, labels in (("act", acts, snapshot["acts"]), ("venue", venues, snapshot["venues"])):
+        for _, _, value in slots.get(slot, []):
+            if normalize(value) not in {normalize(labels[identity]) for identity in identities if identity in labels}:
+                return request, "incompatible"
+    if "time" in slots:
+        start, end, _ = slots["time"][0]
+        mentions, invalid = clock_mentions(message)
+        if invalid or not any((left, right) == (start, end) for left, right, _ in mentions):
+            return request, "incompatible"
+    if "day" in slots:
+        day_text = slots["day"][0][2]
+        if not re.fullmatch(
+            r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|today|tomorrow|yesterday|(?:(?:next|last|this) )?(?:"
+            + "|".join(WEEKDAYS) + r"))", day_text, re.I,
+        ):
+            return request, "incompatible"
+        try:
+            if requested_day(day_text, normalize(day_text), snapshot, {}) != request["day"]:
+                return request, "incompatible"
+        except (ValueError, OverflowError):
+            return request, "incompatible"
+    if "capacity" in slots:
+        amount = VOLUME.fullmatch(slots["capacity"][0][2])
+        if kind != "bags" or not amount or float(amount[1]) != proposed["volume"]:
+            return request, "incompatible"
+    return proposed, "accepted"
 
 
 def display(value, day):
@@ -624,6 +751,9 @@ class Decision:
             return self.result("answer", f'The listed walk from {row["origin"]} to {row["venue"]} '
                                f'takes {row["minutes"]} minutes. Allow extra time for crowds.', [row])
         if kind not in {"entry", "bags"}:
+            if len(venues) == 1:
+                label = self.snapshot["venues"][venues[0]]
+                self.stop("clarify", f"What would you like to check at {label}? I can help with last entry or bag rules.")
             self.stop("clarify", "Which act, walk, or venue rule would you like to check?")
         if len(venues) > 1 or (not venues and len(acts) > 1):
             self.stop("clarify", "Which venue do you mean?")

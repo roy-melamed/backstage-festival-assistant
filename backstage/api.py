@@ -21,7 +21,7 @@ from starlette.requests import ClientDisconnect
 
 from .providers import LangChainProvider, OfflineEmbeddings
 from .storage import Database, SessionContext
-from .turn import Decision, calculate, resolve, validate
+from .turn import Decision, apply_intent_proposal, calculate, resolve, validate
 
 LOG = logging.getLogger("uvicorn.error")
 STATIC = Path(__file__).with_name("static")
@@ -33,6 +33,7 @@ CONCURRENT_TURNS = 8
 SESSION_REQUESTS = 12
 DAILY_REQUESTS_PER_ADDRESS = 120
 DAILY_REQUESTS = 2_000
+INTERPRET_TIMEOUT = 3
 
 
 class Rejected(Exception):
@@ -52,10 +53,31 @@ class Turn(TypedDict, total=False):
     answer: dict
     timings: dict
     reserved_tokens: int
+    interpretation: str
+    embedding: str
 
 
 def safe_answer(state, message):
     return {"state": state, "message": message, "sources": [], "history": [], "timeline": []}
+
+
+def observe_provider_completion(task):
+    if not task.cancelled():
+        task.exception()
+
+
+async def interpret_once(provider, message):
+    task = asyncio.create_task(provider.interpret(message))
+    task.add_done_callback(observe_provider_completion)
+    deadline = asyncio.get_running_loop().time() + INTERPRET_TIMEOUT
+    try:
+        done, _ = await asyncio.wait({task}, timeout=INTERPRET_TIMEOUT)
+        if not done or asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
 
 
 def graph(db, provider, cap):
@@ -74,37 +96,50 @@ def graph(db, provider, cap):
         start = time.monotonic()
         request = resolve(state["message"], state["snapshot"], state["context"])
         reserved = 0
+        outcome = "disabled" if provider is None else "deterministic"
         if provider and not request.get("error") and request["kind"] is None:
             amount = len(state["message"].encode()) + 1024
+            outcome = "quota"
             if await reserve(state, amount):
                 reserved = amount
                 try:
-                    async with asyncio.timeout(3):
-                        request["kind"] = await provider.interpret(state["message"])
+                    proposal = await interpret_once(provider, state["message"])
+                    request, outcome = apply_intent_proposal(
+                        proposal, state["message"], state["snapshot"], state["context"], request,
+                    )
+                except TimeoutError:
+                    outcome = "timeout"
                 except Exception:
-                    pass
+                    outcome = "error"
         return {"request": request, "reserved_tokens": reserved, "db_remaining": state["db_remaining"],
+                "interpretation": outcome,
                 "timings": {**state["timings"], "resolve": round((time.monotonic() - start) * 1000)}}
 
     async def retrieve_node(state: Turn):
         start = time.monotonic()
         request, snapshot = state["request"], state["snapshot"]
-        if request.get("error"):
-            return {"rank": []}
+        if request.get("error") or request["kind"] is None:
+            return {"rank": [], "embedding": "skipped"}
         reserved = state["reserved_tokens"]
         vector = None
+        embedding = "disabled"
         adapter = offline if snapshot["model"] == offline.model else provider
         if adapter is offline:
             vector = await offline.aembed_query(state["message"])
+            embedding = "offline"
         elif adapter and snapshot["model"] == adapter.model:
             amount = len(state["message"].encode()) + 128
+            embedding = "quota"
             if await reserve(state, amount):
                 reserved += amount
                 try:
                     async with asyncio.timeout(1.5):
                         vector = await adapter.aembed_query(state["message"])
+                    embedding = "accepted"
+                except TimeoutError:
+                    embedding = "timeout"
                 except Exception:
-                    pass
+                    embedding = "error"
         kind = request["kind"]
         kinds = {"transfer": ["set"], "entry": ["entry"], "bags": ["bags"],
                  "walk": ["walk"], "set": ["set"]}.get(kind, ["set", "entry", "bags", "walk"])
@@ -119,9 +154,10 @@ def graph(db, provider, cap):
         except psycopg.errors.DataException:
             if vector is None:
                 raise
+            embedding = "rejected"
             rank = await db.rank(snapshot, request["day"], kinds, state["message"], None,
                                  deadline, acts=acts or None, venue=venue)
-        return {"rank": rank, "reserved_tokens": reserved,
+        return {"rank": rank, "reserved_tokens": reserved, "embedding": embedding,
                 "db_remaining": deadline - asyncio.get_running_loop().time(),
                 "timings": {**state["timings"], "retrieve": round((time.monotonic() - start) * 1000)}}
 
@@ -255,6 +291,7 @@ def create_app(db=None, *, provider=None, cap=0, origin=None):
         started = loop.time()
         request_id = secrets.token_hex(12)
         status, timings, reserved = 503, {}, 0
+        interpretation, embedding = "skipped", "skipped"
         result = safe_answer("unavailable", UNAVAILABLE)
         new_id = None
         try:
@@ -305,6 +342,7 @@ def create_app(db=None, *, provider=None, cap=0, origin=None):
                         "timings": {"queue": round((db_start - started) * 1000)},
                     })
                     timings, reserved = output["timings"], output["reserved_tokens"]
+                    interpretation, embedding = output["interpretation"], output["embedding"]
                     candidate = output["answer"]
                     next_context = candidate.pop("_context", None)
                     if candidate["state"] != "unavailable":
@@ -322,8 +360,9 @@ def create_app(db=None, *, provider=None, cap=0, origin=None):
         except Exception:
             # Driver and provider exceptions can include data or connection details.
             pass
-        LOG.info("chat request_id=%s outcome=%s status=%d ms=%d stages=%s reserved_tokens=%d",
-                 request_id, result["state"], status, round((loop.time() - started) * 1000), timings, reserved)
+        LOG.info("chat request_id=%s outcome=%s status=%d ms=%d stages=%s reserved_tokens=%d intent=%s embedding=%s",
+                 request_id, result["state"], status, round((loop.time() - started) * 1000),
+                 timings, reserved, interpretation, embedding)
         response = JSONResponse(result, status_code=status, headers={
             "Cache-Control": "no-store", "X-Request-ID": request_id,
         })
