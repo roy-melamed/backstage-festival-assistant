@@ -1,0 +1,61 @@
+{
+  "project": "Backstage",
+  "operatingPolicy": {
+    "instructionsFile": "../AGENTS.md"
+  },
+  "prd": "brief.md",
+  "sha256": "d947e94b8aec31df66325ac52c9eb874c15fa1703a02d5440d8d80878feec1ea",
+  "runtime": "codex",
+  "roles": {
+    "michael": "fest-michael",
+    "jim": "fest-jim",
+    "dwight": "fest-dwight",
+    "ryan": "fest-ryan",
+    "pam": "fest-pam"
+  },
+  "jira": {
+    "site": "melamed.atlassian.net",
+    "projectKey": "FEST",
+    "projectId": "10033",
+    "connection": "fest_agents",
+    "agentAssignee": {
+      "source": "private squad.config.json#jira.agentAssignee"
+    },
+    "defaultAssignee": {
+      "source": "private squad.config.json#jira.defaultAssignee"
+    },
+    "agentOwner": {
+      "mode": "verified-label",
+      "fieldId": null,
+      "options": {
+        "jim": "owner-jim",
+        "dwight": "owner-dwight",
+        "ryan": "owner-ryan",
+        "pam": "owner-pam",
+        "michael": "owner-michael",
+        "human": "owner-human"
+      },
+      "authority": "Product Owner approved role labels for FEST pending Agent Owner field availability."
+    },
+    "columns": [
+      "To Do",
+      "In Progress",
+      "Code Review",
+      "Ready For Testing",
+      "Testing",
+      "QA Failed",
+      "Evidence Review",
+      "Approved",
+      "Deployed to Production",
+      "Removed from MVP",
+      "Demo verified",
+      "Done"
+    ]
+  },
+  "approval": {
+    "date": "2026-12-11",
+    "authority": "Product Owner in project chat",
+    "scope": "Approved brief for private implementation. No paid usage or public deployment.",
+    "digest": "d947e94b8aec31df66325ac52c9eb874c15fa1703a02d5440d8d80878feec1ea"
+  }
+}
