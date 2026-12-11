@@ -55,6 +55,7 @@ class SessionContext(TypedDict, total=False):
     venue: str
     pending: list[str]
     pending_detail: str
+    bag_topic: str
     _rate: list[float]
 
 
