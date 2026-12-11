@@ -311,3 +311,52 @@ class FixtureTurns(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["state"], "clarify")
                 self.assertEqual(result["sources"], [])
                 self.assertEqual(result["timeline"], [])
+
+    async def test_transfer_roles_with_connectives_and_mixed_endpoints(self):
+        store = FixtureStore()
+        positives = (
+            ("I am leaving Dune Stage at 20:05 for Glasshouse. Can I enter?", "20:17", {"W05", "V04"}),
+            ("Can I watch the finale of Neon Orchard and make it in time for Glass Harbor?",
+             "20:52", {"S01", "U03", "W05", "V04"}),
+            ("Once Neon Orchard finishes, will I be in time for Glass Harbor?",
+             "20:52", {"S01", "U03", "W05", "V04"}),
+            ("Will I be in time for Glass Harbor if I see the closing number of Neon Orchard?",
+             "20:52", {"S01", "U03", "W05", "V04"}),
+            ("Can I reach Glasshouse after watching the final song of Neon Orchard?",
+             "20:52", {"S01", "W05", "V04"}),
+            ("Can I make it to Glass Harbor if I leave Dune Stage at 20:30?",
+             "20:42", {"U03", "W05", "V04"}),
+        )
+        for question, arrival, sources in positives:
+            with self.subTest(question=question):
+                result = await store.answer(question)
+                self.assertEqual(result["state"], "calculate", result["message"])
+                self.assertIn(arrival, result["message"])
+                self.assertEqual({row["id"] for row in result["sources"]}, sources)
+                self.assertIn(arrival, [event["time"] for event in result["timeline"]])
+
+        fixture = json.loads(RAW)
+        fixture["records"].append({
+            "id": "ENTRY-DUNE", "kind": "entry", "venue": "Dune Stage", "last_entry": "22:00",
+            "text": "Dune Stage admits arrivals through 22:00 inclusive.",
+            "published_at": "2027-07-16T10:00:00+01:00",
+        })
+        missing_walk = FixtureStore(json.dumps(fixture).encode())
+        for question in (
+            "When Glass Harbor ends, could I walk to Dune Stage before it closes for entry?",
+            "Could I reach Dune Stage before last entry once Glass Harbor finishes?",
+        ):
+            result = await missing_walk.answer(question)
+            self.assertEqual(result["state"], "unknown")
+            self.assertIn("walking time from Glasshouse to Dune Stage", result["message"])
+            self.assertNotIn("22:00", result["message"])
+            self.assertEqual(result["sources"], [])
+            self.assertEqual(result["timeline"], [])
+
+        for question in (
+            "Should I watch the finale of Neon Orchard or catch Glass Harbor?",
+            "Can I walk between Neon Orchard and Glasshouse before last entry?",
+        ):
+            result = await store.answer(question)
+            self.assertEqual(result["state"], "clarify")
+            self.assertEqual(result["sources"], [])
