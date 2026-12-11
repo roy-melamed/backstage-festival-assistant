@@ -1,0 +1,32 @@
+services:
+  database:
+    image: pgvector/pgvector:0.8.0-pg16
+    environment:
+      POSTGRES_DB: backstage
+      POSTGRES_USER: backstage
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - festival-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U backstage -d backstage"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+  prepare:
+    build: .
+    environment: &offline
+      DATABASE_URL: postgresql://backstage@database/backstage
+    depends_on:
+      database:
+        condition: service_healthy
+    command: ["sh", "-ec", "python -m backstage.storage migrate && python -m backstage.storage ingest"]
+  app:
+    build: .
+    environment: *offline
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8000:8000"
+volumes:
+  festival-data:

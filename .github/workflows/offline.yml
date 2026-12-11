@@ -1,0 +1,60 @@
+name: Offline checks
+on:
+  pull_request:
+  push:
+    branches: [stage, main]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.0-pg16
+        env:
+          POSTGRES_DB: backstage
+          POSTGRES_USER: backstage
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U backstage -d backstage"
+          --health-interval 3s
+          --health-timeout 2s
+          --health-retries 15
+    env:
+      DATABASE_URL: postgresql://backstage@127.0.0.1:5432/backstage
+      PYTHONDONTWRITEBYTECODE: "1"
+      BACKSTAGE_DB_TEST: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt coverage==7.8.0 ruff==0.11.8 mypy==1.15.0 httpx==0.28.1 playwright==1.52.0
+      - run: ruff check backstage tests
+      - run: mypy backstage
+      - run: node --check backstage/static/chat.js
+      - run: coverage run --source=backstage -m unittest discover -s tests -v
+      - run: coverage report -m
+      - run: docker build -t backstage:offline .
+      - run: python -m playwright install --with-deps chromium
+      - name: Smoke test the offline container in Chromium
+        run: |
+          docker run --detach --network host --name backstage-smoke \
+            -e DATABASE_URL backstage:offline
+          python - <<'PYTHON'
+          import time
+          from urllib.request import urlopen
+          for _ in range(30):
+              try:
+                  with urlopen("http://localhost:8000/health/ready", timeout=2):
+                      break
+              except OSError:
+                  time.sleep(1)
+          else:
+              raise SystemExit("Offline app did not become ready")
+          PYTHON
+          python tests/browser_smoke.py
+      - if: always()
+        run: docker rm --force backstage-smoke || true
