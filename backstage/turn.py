@@ -3,7 +3,7 @@ import re
 from datetime import date, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from .corpus import clock, instant, normalize
+from .corpus import bag_claims, clock, instant, normalize
 
 
 def matches(text, names):
@@ -40,7 +40,7 @@ def resolve(message, snapshot, context):
     times = re.findall(r"(?<!\d)(?:[01]\d|2[0-3]):[0-5]\d(?!\d)", message)
     volume = re.search(r"(?<![\d.-])(\d{1,5}(?:\.\d{1,3})?)\s*[- ]?\s*(?:lit(?:re|er)s?|l)\b",
                        message.casefold())
-    bag = re.search(r"\b(back\s?packs?|rucksacks?|bags?|a4)\b", text)
+    bag = re.search(r"\b(back\s?packs?|rucksacks?|bags?|a[34])\b", text)
     if bag:
         kind = "bags"
     elif len(acts) >= 2 and re.search(r"\b(stay|make|reach|get|walk|catch|transfer|end)\b", text):
@@ -95,6 +95,25 @@ def display(value, day):
     return value.strftime("%H:%M") + suffix
 
 
+def a4_size(message):
+    text = normalize(message)
+    if re.search(r"\b(?:not|unsure|uncertain|maybe|might|possibly|approximately|about|around|roughly) (?:an? )?a4\b"
+                 r"|\b(?:unsure|uncertain|maybe|might|possibly|not sure|don t know)\b.*\ba4\b"
+                 r"|\ba4 (?:or|to) (?:larger|bigger|a3)\b", text):
+        return None
+    comparison = re.search(r"\b((?:no |not )?)(larger|bigger|wider|taller|longer|smaller) than a4\b", text)
+    if comparison:
+        if comparison[2] == "smaller":
+            return None if comparison[1] else "within"
+        return "within" if comparison[1] else "oversized"
+    if re.search(r"\b(?:over|exceeds?|above|beyond) a4\b|\ba3(?: sized)?\b", text):
+        return "oversized"
+    if re.search(r"\b(?:up to|at most|within) a4\b|\ba4(?: (?:size|sized))? (?:hand carried )?bags?\b"
+                 r"|\bbags? (?:is |that is |the size of )?a4(?: size| sized)?\b|^a4(?: size| sized)?$", text):
+        return "within"
+    return None
+
+
 def evidence(row):
     return {"id": row["id"], "extract": row["text"][:360]}
 
@@ -141,6 +160,16 @@ class Decision:
                     or (keys.get("venue") and row["venue_id"] != keys["venue"])
                     or (keys.get("origin") and row.get("origin_id") != keys["origin"])):
                 self.stop("unavailable", "I couldn’t verify the supporting records.")
+            if kind == "bags":
+                try:
+                    claims = bag_claims(row)
+                except ValueError:
+                    self.stop("unavailable", "I couldn’t verify the supporting bag policy.")
+                if (row["venue"] != self.snapshot["venues"].get(row["venue_id"])
+                        or claims[0] is not row["backpacks"]
+                        or claims[1] != row.get("max_backpack_litres")
+                        or claims[2] is not row["hand_carried_a4"]):
+                    self.stop("unavailable", "I couldn’t verify the supporting bag policy.")
             self.rows[row["id"]] = row
         return sorted(rows, key=lambda row: (self.rank.get(row["id"], 999), row["id"]))
 
@@ -304,13 +333,16 @@ class Decision:
         sources = [*provenance, row]
         allowance = " Small hand-carried bags up to A4 size are permitted." if row["hand_carried_a4"] else ""
         bag = self.request["bag"]
-        a4 = "a4" in normalize(self.request["message"]).split()
-        if bag in {"bag", "bags"} and not a4:
-            self.stop("clarify", "Is it a backpack or a hand-carried bag, and how large is it?",
-                      sources, context)
-        if a4 and bag in {"bag", "bags", "a4"}:
+        if bag in {"bag", "bags", "a4", "a3"}:
             if not allowance:
-                self.stop("unknown", f"The current records don’t establish an A4 allowance at {label}.")
+                self.stop("unknown", f"The current records don’t establish a hand-carried bag allowance at {label}.")
+            size = a4_size(self.request["message"])
+            if size is None:
+                self.stop("clarify", "Is it a hand-carried bag no larger than A4?",
+                          sources, {**context, "pending_detail": "hand_carried_size"})
+            if size == "oversized":
+                return self.result("answer", f"No. {label} only permits hand-carried bags up to A4 size.",
+                                   sources, context)
             return self.result("answer", f"Yes, if it’s hand-carried. {label} allows bags up to A4 size.",
                                sources, context)
         if not row["backpacks"]:

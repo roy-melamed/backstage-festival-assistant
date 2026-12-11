@@ -28,6 +28,21 @@ def clock(day, value, zone):
     return datetime.combine(date.fromisoformat(day), time.fromisoformat(value), ZoneInfo(zone))
 
 
+def bag_claims(row):
+    """Parse the controlled policy sentences from the extract visitors receive."""
+    text = normalize(row["text"][:360].split("<", 1)[0])
+    allowance = "small hand carried bags up to a4 size are permitted"
+    venue = normalize(row["venue"])
+    if text == f"no backpacks inside {venue}":
+        return False, None, False
+    if text == f"no backpacks inside {venue} {allowance}":
+        return False, None, True
+    match = re.fullmatch(rf"{re.escape(venue)} allows small backpacks up to ([0-9]+) litres", text)
+    if match and int(match[1]) > 0:
+        return True, int(match[1]), False
+    raise ValueError("Unverified bag policy extract")
+
+
 def prepare(raw):
     data = json.loads(raw)
     zone = data["timezone"]
@@ -75,15 +90,11 @@ def prepare(raw):
                     or not re.search(rf'(?<!\d){row["minutes"]} minutes?\b', source_text)):
                 raise ValueError("Invalid route duration")
         elif kind == "bags":
-            if type(row["backpacks"]) is not bool:
-                raise ValueError("Invalid backpack constraint")
-            if row["backpacks"]:
-                limit = row["max_backpack_litres"]
-                if type(limit) is not int or limit <= 0 or f"up to {limit} litres" not in source_text:
-                    raise ValueError("Unverified backpack allowance")
-            elif "no backpacks" not in source_text.casefold():
-                raise ValueError("Unverified backpack prohibition")
-            row["hand_carried_a4"] = "hand-carried bags up to a4" in source_text.casefold()
+            backpacks, limit, a4 = bag_claims(row)
+            if (row["backpacks"] is not backpacks or row.get("max_backpack_litres") != limit
+                    or row.get("hand_carried_a4", a4) is not a4):
+                raise ValueError("Bag policy facts contradict the extract")
+            row["hand_carried_a4"] = a4
         else:
             raise ValueError("Unknown record kind")
         rows[key] = row

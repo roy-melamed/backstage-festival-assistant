@@ -153,3 +153,41 @@ class FixtureTurns(unittest.IsolatedAsyncioTestCase):
         answer = await WrongDayStore().answer("Can I still enter Glasshouse at 20:45?")
         self.assertEqual(answer["state"], "unavailable")
         self.assertEqual(answer["sources"], [])
+
+    async def test_a4_comparisons_and_uncertainty(self):
+        store = FixtureStore()
+        examples = [
+            ("Can I bring a bag larger than A4 to Glasshouse?", "answer", "No."),
+            ("Can I bring a bag no bigger than A4 to Glasshouse?", "answer", "Yes,"),
+            ("Can I bring a bag that is not larger than A4 to Glasshouse?", "answer", "Yes,"),
+            ("Can I bring a hand-carried bag that is A4 at Glasshouse?", "answer", "Yes,"),
+            ("Can I bring a bag that is not A4 at Glasshouse?", "clarify", "Is it"),
+            ("Can I bring a bag that might be A4 at Glasshouse?", "clarify", "Is it"),
+            ("Can I bring a bag at Glasshouse? I’m not sure if it is A4.", "clarify", "Is it"),
+        ]
+        for message, state, prefix in examples:
+            with self.subTest(message=message):
+                answer = await store.answer(message)
+                self.assertEqual(answer["state"], state)
+                self.assertTrue(answer["message"].startswith(prefix), answer["message"])
+                self.assertEqual([row["id"] for row in answer["sources"]], ["V06"])
+
+    async def test_bag_text_must_support_venue_and_claims(self):
+        for replacement in (
+            "No backpacks inside Main Field. Small hand-carried bags up to A4 size are permitted.",
+            "No backpacks inside Glasshouse. Small hand-carried bags up to A4 size are prohibited.",
+            "No backpacks inside Glasshouse. Small hand-carried bags up to A4 size are permitted. "
+            "Glasshouse allows all backpacks.",
+        ):
+            with self.subTest(replacement=replacement):
+                fixture = json.loads(RAW)
+                rule = next(row for row in fixture["records"] if row["id"] == "V06")
+                rule["text"] = replacement
+                with self.assertRaises(ValueError):
+                    prepare(json.dumps(fixture).encode())
+                store = FixtureStore()
+                active = next(row for row in store.rows if row["id"] == "V06")
+                active["text"] = replacement
+                answer = await store.answer("What about my backpack at Glasshouse?")
+                self.assertEqual(answer["state"], "unavailable")
+                self.assertEqual(answer["sources"], [])

@@ -7,6 +7,8 @@ const send = document.querySelector("#send");
 const status = document.querySelector("#status");
 const suggestions = document.querySelector("#suggestions");
 let revision = 0;
+let conversationId = null;
+let stale = false;
 let busy = false;
 
 function element(tag, text, className) {
@@ -48,16 +50,10 @@ function addTurn(speaker, value, result) {
   conversation.scrollTop = conversation.scrollHeight;
 }
 
-async function readRevision() {
-  const response = await fetch("/api/session", { cache: "no-store", signal: AbortSignal.timeout(3000) });
-  if (!response.ok) throw new Error("Session unavailable");
-  revision = (await response.json()).revision;
-}
-
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const question = message.value.trim();
-  if (busy || !question) return;
+  if (busy || stale || !question) return;
   busy = true;
   send.disabled = true;
   suggestions.hidden = true;
@@ -65,22 +61,27 @@ form.addEventListener("submit", async (event) => {
   status.textContent = "Checking the current records…";
   addTurn("You", question);
   try {
-    await readRevision();
     const response = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: question, revision, turn_id: crypto.randomUUID() }),
+      body: JSON.stringify({ message: question, revision, conversation: conversationId, turn_id: crypto.randomUUID() }),
       signal: AbortSignal.timeout(9000),
     });
     const result = await response.json();
-    addTurn("Backstage", result.message, result);
+    if (response.ok) {
+      revision = result.revision;
+      conversationId = result.conversation;
+    } else if (response.status === 409) {
+      stale = true;
+    }
+    addTurn("Backstage", stale ? "This transcript is stale. Reload to start a new conversation." : result.message, result);
     if (!response.ok) message.value = question;
   } catch {
     addTurn("Backstage", "The chat is temporarily unavailable. Please try again.", {});
     message.value = question;
   } finally {
     busy = false;
-    send.disabled = false;
+    send.disabled = stale;
     status.textContent = "";
     message.focus();
   }

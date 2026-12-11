@@ -26,6 +26,7 @@ from .turn import Decision, calculate, resolve, validate
 LOG = logging.getLogger("uvicorn.error")
 STATIC = Path(__file__).with_name("static")
 COOKIE = "__Host-backstage"
+LOOPBACK_COOKIE = "backstage-loopback"
 UNAVAILABLE = "I couldn’t verify the current records. Please try again shortly."
 REQUEST_BYTES = 12_288
 CONCURRENT_TURNS = 8
@@ -136,7 +137,7 @@ def graph(db, provider, cap):
         return {"decision": decision, "draft": draft, "db_remaining": state["db_remaining"] - elapsed,
                 "timings": {**state["timings"], "decide": round(elapsed * 1000)}}
 
-    def validate_node(state: Turn):
+    async def validate_node(state: Turn):
         start = time.monotonic()
         decision = state.get("decision")
         answer = validate(decision, state["draft"]) if decision else state["draft"]
@@ -169,13 +170,31 @@ async def payload(request):
         message = data["message"]
         turn_id = UUID(data["turn_id"])
         revision = data["revision"]
+        bound = "conversation" in data
+        conversation = data.get("conversation")
+        if (conversation is not None and (not isinstance(conversation, str)
+                                         or not re.fullmatch(r"[a-f0-9]{64}", conversation))
+                or (bound and conversation is None and revision != 0)):
+            raise ValueError
         if (not isinstance(message, str) or not message.strip() or len(message) > 2000
                 or "\x00" in message or type(revision) is not int or not 0 <= revision < 2**31):
             raise ValueError
         message.encode("utf-8")
     except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
         raise Rejected(400, "Send a message of 1 to 2,000 characters and a valid turn reference.") from None
-    return message.strip(), turn_id, revision
+    return message.strip(), turn_id, revision, bound, conversation
+
+
+def session_cookie(request):
+    # Offline HTTP loopback browsers can reject the Secure cookie.
+    if request.url.scheme == "http" and request.url.hostname in {"localhost", "127.0.0.1", "::1"}:
+        return LOOPBACK_COOKIE
+    return COOKIE
+
+
+def conversation_id(sid):
+    # A transcript identifier cannot be used as a session credential.
+    return sha256(("backstage-transcript:" + sid).encode()).hexdigest()
 
 
 def same_origin(request, origin):
@@ -220,7 +239,7 @@ def create_app(db=None, *, provider=None, cap=0, origin=None):
 
     @app.get("/api/session")
     async def session_state(request: Request):
-        sid = request.cookies.get(COOKIE, "")
+        sid = request.cookies.get(session_cookie(request), "")
         session = None
         if re.fullmatch(r"[a-f0-9]{64}", sid):
             try:
@@ -242,7 +261,7 @@ def create_app(db=None, *, provider=None, cap=0, origin=None):
             async with asyncio.timeout_at(started + 7.9):
                 if not same_origin(request, origin):
                     raise Rejected(400, "Chat requests must come from this site.")
-                message, turn_id, revision = await payload(request)
+                message, turn_id, revision, bound, conversation = await payload(request)
                 async with slots:
                     db_start = loop.time()
                     deadline = db_start + 1
@@ -259,7 +278,11 @@ def create_app(db=None, *, provider=None, cap=0, origin=None):
                         raise Rejected(429, "The daily chat limit has been reached.")
                     if not await db.reserve("peer:" + key, 1, DAILY_REQUESTS_PER_ADDRESS, deadline):
                         raise Rejected(429, "Too many requests. Please try again later.")
-                    sid = request.cookies.get(COOKIE, "")
+                    sid = request.cookies.get(session_cookie(request), "")
+                    if bound and conversation is None:
+                        sid = ""
+                    if bound and conversation is not None and conversation != conversation_id(sid):
+                        raise Rejected(409, "This transcript is stale. Reload to start a new conversation.")
                     session: tuple[int, SessionContext] | None = (
                         await db.session(sid, deadline) if re.fullmatch(r"[a-f0-9]{64}", sid) else None
                     )
@@ -290,7 +313,7 @@ def create_app(db=None, *, provider=None, cap=0, origin=None):
                         if not await db.commit_turn(sid, revision, turn_id, next_context, [*rate, now],
                                                     loop.time() + output["db_remaining"]):
                             raise Rejected(409, "This turn was already applied or the conversation advanced.")
-                        result = {**candidate, "revision": revision + 1}
+                        result = {**candidate, "revision": revision + 1, "conversation": conversation_id(sid)}
                         status = 200
         except Rejected as error:
             result, status = safe_answer("rejected", error.message), error.status
@@ -305,7 +328,9 @@ def create_app(db=None, *, provider=None, cap=0, origin=None):
             "Cache-Control": "no-store", "X-Request-ID": request_id,
         })
         if new_id and status == 200:
-            response.set_cookie(COOKIE, new_id, secure=True, httponly=True, samesite="strict", path="/")
+            name = session_cookie(request)
+            response.set_cookie(name, new_id, secure=name == COOKIE, httponly=True,
+                                samesite="strict", path="/")
         return response
 
     return app

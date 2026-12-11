@@ -127,3 +127,62 @@ class PostgresAPI(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.json()["state"], "unavailable")
         self.assertNotIn("private database details", response.text)
+
+
+class BrowserSessionContract(unittest.IsolatedAsyncioTestCase):
+    async def test_loopback_follow_up_and_stale_transcript(self):
+        from httpx import ASGITransport, AsyncClient
+        from backstage.api import create_app
+        from backstage.providers import OfflineEmbeddings
+        from test_turn import FixtureStore
+
+        class SessionStore(FixtureStore):
+            def __init__(self):
+                super().__init__()
+                self.sessions = {}
+
+            async def snapshot(self, deadline):
+                return {**self.metadata, "model": OfflineEmbeddings.model}
+
+            async def rank(self, *args, **kwargs):
+                return []
+
+            async def reserve(self, *args):
+                return True
+
+            async def new_session(self, sid, deadline):
+                self.sessions[sid] = (0, {})
+
+            async def session(self, sid, deadline):
+                return self.sessions.get(sid)
+
+            async def commit_turn(self, sid, revision, turn_id, context, rate, deadline):
+                if self.sessions[sid][0] != revision:
+                    return False
+                self.sessions[sid] = (revision + 1, {**context, "_rate": rate})
+                return True
+
+        async with AsyncClient(transport=ASGITransport(app=create_app(SessionStore())),
+                               base_url="http://localhost:8000") as client:
+            async def send(message, revision=0, conversation=None):
+                return await client.post("/api/chat", json={
+                    "message": message, "revision": revision, "conversation": conversation,
+                    "turn_id": str(uuid4()),
+                })
+
+            initial = await send(CASES[0]["turns"][0])
+            self.assertEqual(initial.status_code, 200, initial.text)
+            self.assertIn("HttpOnly", initial.headers["set-cookie"])
+            first = initial.json()
+            follow_up = await send("What about my backpack?", first["revision"], first["conversation"])
+            self.assertEqual(follow_up.status_code, 200, follow_up.text)
+            self.assertIn("Backpacks are prohibited at Glasshouse.", follow_up.json()["message"])
+            stale_revision = await send("What about my backpack?", first["revision"], first["conversation"])
+            self.assertEqual(stale_revision.status_code, 409)
+
+            other_tab = await send("Can I still enter Glasshouse at 20:45?")
+            self.assertEqual(other_tab.status_code, 200, other_tab.text)
+            self.assertNotEqual(first["conversation"], other_tab.json()["conversation"])
+            stale_transcript = await send("What about my backpack?", first["revision"], first["conversation"])
+            self.assertEqual(stale_transcript.status_code, 409)
+            self.assertIn("stale", stale_transcript.json()["message"])
