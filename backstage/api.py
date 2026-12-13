@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from langgraph.graph import END, START, StateGraph
 from starlette.requests import ClientDisconnect
 
-from .providers import LangChainProvider, OfflineEmbeddings
+from .providers import LangChainProvider, OfflineEmbeddings, ProviderTimeout
 from .storage import Database, SessionContext
 from .turn import Decision, apply_intent_proposal, calculate, resolve, validate
 
@@ -33,7 +33,10 @@ CONCURRENT_TURNS = 8
 SESSION_REQUESTS = 12
 DAILY_REQUESTS_PER_ADDRESS = 120
 DAILY_REQUESTS = 2_000
+REQUEST_TIMEOUT = 7.9
 INTERPRET_TIMEOUT = 3
+EMBEDDING_TIMEOUT = 1.5
+RESPONSE_RESERVE = 0.1
 
 
 class Rejected(Exception):
@@ -47,6 +50,7 @@ class Turn(TypedDict, total=False):
     context: SessionContext
     request: dict
     db_remaining: float
+    request_deadline: float
     rank: list
     decision: Decision
     draft: dict
@@ -66,13 +70,16 @@ def observe_provider_completion(task):
         task.exception()
 
 
-async def interpret_once(provider, message):
-    task = asyncio.create_task(provider.interpret(message))
+async def interpret_once(provider, message, deadline):
+    loop = asyncio.get_running_loop()
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        raise TimeoutError
+    task = asyncio.create_task(provider.interpret(message, deadline=deadline))
     task.add_done_callback(observe_provider_completion)
-    deadline = asyncio.get_running_loop().time() + INTERPRET_TIMEOUT
     try:
-        done, _ = await asyncio.wait({task}, timeout=INTERPRET_TIMEOUT)
-        if not done or asyncio.get_running_loop().time() >= deadline:
+        done, _ = await asyncio.wait({task}, timeout=remaining)
+        if not done or loop.time() >= deadline:
             raise TimeoutError
         return task.result()
     finally:
@@ -97,23 +104,38 @@ def graph(db, provider, cap):
         request = resolve(state["message"], state["snapshot"], state["context"])
         reserved = 0
         outcome = "disabled" if provider is None else "deterministic"
+        timings = dict(state["timings"])
         if provider and not request.get("error") and request["kind"] is None:
-            amount = len(state["message"].encode()) + 1024
-            outcome = "quota"
-            if await reserve(state, amount):
-                reserved = amount
-                try:
-                    proposal = await interpret_once(provider, state["message"])
-                    request, outcome = apply_intent_proposal(
-                        proposal, state["message"], state["snapshot"], state["context"], request,
-                    )
-                except TimeoutError:
-                    outcome = "timeout"
-                except Exception:
-                    outcome = "error"
+            loop = asyncio.get_running_loop()
+            # Leave room for the remaining database work, an embedding and the response.
+            downstream = max(0, state["db_remaining"]) + EMBEDDING_TIMEOUT + RESPONSE_RESERVE
+            latest = state["request_deadline"] - downstream
+            outcome = "budget_skip"
+            if loop.time() < latest:
+                amount = len(state["message"].encode()) + 1024
+                outcome = "quota"
+                if await reserve(state, amount):
+                    reserved = amount
+                    advisory_start = loop.time()
+                    deadline = min(latest, advisory_start + INTERPRET_TIMEOUT)
+                    if advisory_start >= deadline:
+                        outcome = "budget_skip"
+                    else:
+                        try:
+                            proposal = await interpret_once(provider, state["message"], deadline)
+                            request, outcome = apply_intent_proposal(
+                                proposal, state["message"], state["snapshot"], state["context"], request,
+                            )
+                        except ProviderTimeout:
+                            outcome = "sdk_timeout"
+                        except TimeoutError:
+                            outcome = "timeout"
+                        except Exception:
+                            outcome = "error"
+                        timings["interpret"] = round((loop.time() - advisory_start) * 1000)
         return {"request": request, "reserved_tokens": reserved, "db_remaining": state["db_remaining"],
                 "interpretation": outcome,
-                "timings": {**state["timings"], "resolve": round((time.monotonic() - start) * 1000)}}
+                "timings": {**timings, "resolve": round((time.monotonic() - start) * 1000)}}
 
     async def retrieve_node(state: Turn):
         start = time.monotonic()
@@ -133,7 +155,7 @@ def graph(db, provider, cap):
             if await reserve(state, amount):
                 reserved += amount
                 try:
-                    async with asyncio.timeout(1.5):
+                    async with asyncio.timeout(EMBEDDING_TIMEOUT):
                         vector = await adapter.aembed_query(state["message"])
                     embedding = "accepted"
                 except TimeoutError:
@@ -289,13 +311,14 @@ def create_app(db=None, *, provider=None, cap=0, origin=None):
     async def chat(request: Request):
         loop = asyncio.get_running_loop()
         started = loop.time()
+        request_deadline = started + REQUEST_TIMEOUT
         request_id = secrets.token_hex(12)
         status, timings, reserved = 503, {}, 0
         interpretation, embedding = "skipped", "skipped"
         result = safe_answer("unavailable", UNAVAILABLE)
         new_id = None
         try:
-            async with asyncio.timeout_at(started + 7.9):
+            async with asyncio.timeout_at(request_deadline):
                 if not same_origin(request, origin):
                     raise Rejected(400, "Chat requests must come from this site.")
                 message, turn_id, revision, bound, conversation = await payload(request)
@@ -338,7 +361,7 @@ def create_app(db=None, *, provider=None, cap=0, origin=None):
                         raise Rejected(429, "Too many messages. Try again in a minute.")
                     output = await flow.ainvoke({
                         "message": message, "snapshot": snapshot, "context": context,
-                        "db_remaining": deadline - loop.time(),
+                        "db_remaining": deadline - loop.time(), "request_deadline": request_deadline,
                         "timings": {"queue": round((db_start - started) * 1000)},
                     })
                     timings, reserved = output["timings"], output["reserved_tokens"]

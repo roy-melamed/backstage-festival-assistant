@@ -1,4 +1,5 @@
 """Offline fixture adapter and optional bounded LangChain adapters."""
+import asyncio
 import hashlib
 import math
 import re
@@ -61,6 +62,10 @@ class OfflineEmbeddings:
         return self.embed_query(text)
 
 
+class ProviderTimeout(TimeoutError):
+    """The native chat client timed out before the application cutoff."""
+
+
 class LangChainProvider:
     def __init__(self, embedding_model, chat_model=None):
         from langchain_openai import ChatOpenAI, OpenAIEmbeddings
@@ -81,12 +86,21 @@ class LangChainProvider:
     async def aembed_query(self, text):
         return await self.embeddings.aembed_query(text)
 
-    async def interpret(self, text):
+    async def interpret(self, text, *, deadline):
         if self.interpreter is None:
             return None
         from langchain_core.messages import AIMessage
+        from openai import APITimeoutError
 
-        raw = await self.interpreter.ainvoke([("system", INTENT_PROMPT), ("human", text)])
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise TimeoutError
+        try:
+            raw = await self.interpreter.ainvoke(
+                [("system", INTENT_PROMPT), ("human", text)], timeout=remaining,
+            )
+        except APITimeoutError:
+            raise ProviderTimeout from None
         if not isinstance(raw, AIMessage) or raw.invalid_tool_calls or len(raw.tool_calls) > 1:
             raise ValueError("Invalid intent tool response")
         if not raw.tool_calls:

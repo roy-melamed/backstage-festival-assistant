@@ -2,12 +2,13 @@
 import asyncio
 import os
 import unittest
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import ANY, AsyncMock, patch
 from uuid import uuid4
 
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Request
 
-from backstage.api import create_app, graph
+from backstage.api import create_app, graph, interpret_once
 from backstage.providers import INTENT_PROMPT, LangChainProvider
 
 from test_api_postgres import SessionStore
@@ -53,12 +54,13 @@ class ProviderStore(SessionStore):
 
 
 class LiveRouting(unittest.IsolatedAsyncioTestCase):
-    async def turn(self, message, provider, store=None):
+    async def turn(self, message, provider, store=None, *, request_budget=7.9):
         store = store if store is not None else ProviderStore()
         snapshot = await store.snapshot(0)
         return await graph(store, provider, 100_000).ainvoke({
             "message": message, "snapshot": snapshot, "context": {},
             "db_remaining": 1, "timings": {},
+            "request_deadline": asyncio.get_running_loop().time() + request_budget,
         })
 
     async def test_deterministic_admission_and_pack_language(self):
@@ -123,7 +125,7 @@ class LiveRouting(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(followup.status_code, 200, followup.text)
             self.assertEqual([row["id"] for row in followup.json()["sources"]], ["V07"])
             self.assertTrue(followup.json()["message"].startswith("Yes."))
-            provider.interpret.assert_awaited_once_with(question)
+            provider.interpret.assert_awaited_once_with(question, deadline=ANY)
 
     async def test_valid_suggestions_still_require_current_records(self):
         timed = "Door situation at Glasshouse at 20:45 today?"
@@ -185,7 +187,7 @@ class LiveRouting(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(output["answer"]["state"], "clarify")
                 self.assertEqual(output["answer"]["sources"], [])
                 self.assertEqual(store.rank_vectors, [])
-                provider.interpret.assert_awaited_once_with(question)
+                provider.interpret.assert_awaited_once_with(question, deadline=ANY)
         ambiguous = "What's the door situation at Glasshouse or Main Field?"
         output = await self.turn(ambiguous, Provider(proposal(ambiguous, venue="Glasshouse")))
         self.assertEqual(output["interpretation"], "incompatible")
@@ -226,18 +228,24 @@ class LiveRouting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(denied["answer"]["state"], "clarify")
         provider.interpret.assert_not_awaited()
 
-        async def late_reply(_):
+        async def late_reply(_, *, deadline):
             try:
                 await asyncio.sleep(10)
             except asyncio.CancelledError:
+                await asyncio.sleep(0)
+                finished.set()
                 return valid
 
+        finished = asyncio.Event()
         provider.interpret.side_effect = late_reply
         with patch("backstage.api.INTERPRET_TIMEOUT", 0.01):
             result = await self.turn(question, provider)
         self.assertEqual(result["interpretation"], "timeout")
         self.assertEqual(result["answer"]["state"], "clarify")
         provider.interpret.assert_awaited_once()
+        await asyncio.wait_for(finished.wait(), timeout=1)
+        self.assertEqual(result["answer"]["sources"], [])
+        self.assertIn("interpret", result["timings"])
 
         provider.interpret.side_effect = RuntimeError("private synthetic provider error")
         result = await self.turn(question, provider)
@@ -258,6 +266,7 @@ class LiveRouting(unittest.IsolatedAsyncioTestCase):
         from langchain_core.messages import AIMessage
         from langchain_core.outputs import ChatGeneration, ChatResult
         from langchain_openai import ChatOpenAI
+        from openai import APITimeoutError
 
         question = "What's the door situation at Glasshouse?"
         valid = proposal(question, venue="Glasshouse")
@@ -272,18 +281,70 @@ class LiveRouting(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "offline-test-only"}), patch.object(
             ChatOpenAI, "_agenerate", new_callable=AsyncMock
         ) as generate:
-            generate.side_effect = [ChatResult(generations=[ChatGeneration(message=reply)]) for reply in responses]
+            generate.side_effect = [
+                *(ChatResult(generations=[ChatGeneration(message=reply)]) for reply in responses),
+                APITimeoutError(request=Request("POST", "https://synthetic.invalid")),
+            ]
             provider = LangChainProvider("offline-test-embedding", "offline-test-chat")
-            first = await self.turn(question, provider)
+            first = await self.turn(question, provider, request_budget=3.6)
             second = await self.turn(question, provider)
             multiple = await self.turn(question, provider)
+            sdk_timeout = await self.turn(question, provider)
         self.assertEqual(first["interpretation"], "accepted")
         self.assertEqual([row["id"] for row in first["answer"]["sources"]], ["V04"])
         self.assertEqual(second["interpretation"], "missing")
         self.assertEqual(second["answer"]["state"], "clarify")
         self.assertEqual(multiple["interpretation"], "error")
         self.assertEqual(multiple["answer"]["sources"], [])
-        self.assertEqual(generate.await_count, 3)
+        self.assertEqual(sdk_timeout["interpretation"], "sdk_timeout")
+        self.assertEqual(sdk_timeout["answer"]["sources"], [])
+        self.assertIn("interpret", sdk_timeout["timings"])
+        self.assertEqual(generate.await_count, 4)
+        for call in generate.await_args_list:
+            self.assertGreater(call.kwargs["timeout"], 0)
+            self.assertLessEqual(call.kwargs["timeout"], 3)
+            self.assertFalse(call.kwargs["parallel_tool_calls"])
+        self.assertLessEqual(generate.await_args_list[0].kwargs["timeout"], 1.0)
         messages = generate.await_args_list[0].args[0]
         self.assertEqual(messages[0].content, INTENT_PROMPT)
         self.assertEqual(messages[1].content, question)
+
+    async def test_exact_cutoff_excludes_a_completed_proposal(self):
+        async def completed(tasks, *, timeout):
+            self.assertEqual(timeout, 1)
+            await next(iter(tasks))
+            clock.time = lambda: 11
+            return tasks, set()
+
+        clock = SimpleNamespace(time=lambda: 10)
+        provider = Provider({"kind": "entry", "spans": []})
+        with patch("backstage.api.asyncio.get_running_loop", return_value=clock), patch(
+            "backstage.api.asyncio.wait", side_effect=completed
+        ), self.assertRaises(TimeoutError):
+            await interpret_once(provider, "Gate policy at Juniper Tent?", 11)
+        provider.interpret.assert_awaited_once_with("Gate policy at Juniper Tent?", deadline=11)
+
+    async def test_queue_wait_spends_request_budget_and_skips_provider(self):
+        class Queue:
+            async def __aenter__(self):
+                await asyncio.sleep(0.18)
+
+            async def __aexit__(self, *args):
+                pass
+
+        question = "What's the gate policy at Glasshouse?"
+        store = ProviderStore()
+        provider = Provider(proposal(question, cue="gate policy", venue="Glasshouse"))
+        with patch("backstage.api.asyncio.Semaphore", return_value=Queue()):
+            app = create_app(store, provider=provider, cap=100_000)
+        with patch("backstage.api.REQUEST_TIMEOUT", 2.7), self.assertLogs("uvicorn.error") as logs:
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost:8000") as client:
+                response = await client.post("/api/chat", headers={"Origin": "http://localhost:8000"},
+                                             json={"message": question, "turn_id": str(uuid4()), "revision": 0})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["state"], "clarify")
+        self.assertEqual(response.json()["sources"], [])
+        self.assertIn("intent=budget_skip", logs.output[-1])
+        self.assertNotIn(question, logs.output[-1])
+        provider.interpret.assert_not_awaited()
+        provider.aembed_query.assert_not_awaited()
