@@ -1,15 +1,16 @@
 """Exercise advisory routing with public records and in-process providers."""
 import asyncio
+import json
 import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, patch
 from uuid import uuid4
 
-from httpx import ASGITransport, AsyncClient, Request
+from httpx import ASGITransport, AsyncClient, Client, MockTransport, Request, Response
 
 from backstage.api import create_app, graph, interpret_once
-from backstage.providers import INTENT_PROMPT, LangChainProvider
+from backstage.providers import INTENT_PROMPT, INTENT_SCHEMA, LangChainProvider
 
 from test_api_postgres import SessionStore
 
@@ -285,7 +286,7 @@ class LiveRouting(unittest.IsolatedAsyncioTestCase):
                 *(ChatResult(generations=[ChatGeneration(message=reply)]) for reply in responses),
                 APITimeoutError(request=Request("POST", "https://synthetic.invalid")),
             ]
-            provider = LangChainProvider("offline-test-embedding", "offline-test-chat")
+            provider = LangChainProvider("offline-test-embedding", "gpt-6-luna")
             first = await self.turn(question, provider, request_budget=3.6)
             second = await self.turn(question, provider)
             multiple = await self.turn(question, provider)
@@ -308,6 +309,70 @@ class LiveRouting(unittest.IsolatedAsyncioTestCase):
         messages = generate.await_args_list[0].args[0]
         self.assertEqual(messages[0].content, INTENT_PROMPT)
         self.assertEqual(messages[1].content, question)
+
+    def test_native_tool_payload_through_mock_transport(self):
+        from langchain_openai import ChatOpenAI
+
+        question = "What is the gate policy at Juniper Tent?"
+        valid = proposal(question, cue="gate policy", venue="Juniper Tent")
+        bodies = []
+
+        def respond(request):
+            self.assertEqual(str(request.url), "https://synthetic.invalid/v1/chat/completions")
+            self.assertAlmostEqual(request.extensions["timeout"]["read"], 0.25)
+            bodies.append(json.loads(request.content))
+            return Response(200, json={
+                "id": "synthetic", "object": "chat.completion", "created": 0, "model": "synthetic",
+                "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "content": None, "tool_calls": [{
+                        "id": "synthetic", "type": "function",
+                        "function": {"name": "intent", "arguments": json.dumps(valid)},
+                    }],
+                }}],
+            })
+
+        with Client(transport=MockTransport(respond), trust_env=False) as client:
+            async def reject_async(_request):
+                self.fail("Unexpected async request during synchronous payload verification")
+
+            with (
+                patch("langchain_openai.OpenAIEmbeddings") as embeddings,
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                def offline_chat(**kwargs):
+                    return ChatOpenAI(**kwargs, api_key="offline-test-only",
+                                      base_url="https://synthetic.invalid/v1",
+                                      http_client=client, http_async_client=async_client)
+
+                async_client = AsyncClient(transport=MockTransport(reject_async), trust_env=False)
+                try:
+                    for model in ("gpt-6-luna", "synthetic-chat"):
+                        with patch("langchain_openai.ChatOpenAI", side_effect=offline_chat):
+                            provider = LangChainProvider("text-embedding-3-small", model)
+                        reply = provider.interpreter.invoke(
+                            [("system", INTENT_PROMPT), ("human", question)], timeout=0.25,
+                        )
+                        self.assertEqual(reply.tool_calls[0]["args"], valid)
+                finally:
+                    asyncio.run(async_client.aclose())
+                self.assertEqual(embeddings.call_args.kwargs, {
+                    "model": "text-embedding-3-small", "max_retries": 0, "timeout": 1.5,
+                })
+
+        self.assertEqual(len(bodies), 2)
+        for body, model in zip(bodies, ("gpt-6-luna", "synthetic-chat"), strict=True):
+            self.assertEqual(body["model"], model)
+            self.assertEqual(body["max_completion_tokens"], 128)
+            self.assertIs(body["parallel_tool_calls"], False)
+            self.assertEqual(body["tool_choice"], {"type": "function", "function": {"name": "intent"}})
+            self.assertEqual(body["tools"], [{"type": "function", "function": {**INTENT_SCHEMA, "strict": True}}])
+            self.assertEqual(body["messages"], [
+                {"role": "system", "content": INTENT_PROMPT}, {"role": "user", "content": question},
+            ])
+        self.assertEqual(bodies[0]["reasoning_effort"], "none")
+        self.assertEqual(bodies[0]["service_tier"], "default")
+        self.assertNotIn("reasoning_effort", bodies[1])
+        self.assertNotIn("service_tier", bodies[1])
 
     async def test_exact_cutoff_excludes_a_completed_proposal(self):
         async def completed(tasks, *, timeout):
