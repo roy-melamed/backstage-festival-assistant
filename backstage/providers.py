@@ -75,7 +75,14 @@ class LangChainProvider:
         self.interpreter = None
         if chat_model is None:
             return
-        chat = ChatOpenAI(model=chat_model, max_retries=0, timeout=3, max_completion_tokens=128)
+        # Luna supports Chat Completions tools only with reasoning disabled.
+        is_luna = chat_model == "gpt-6-luna"
+        chat = ChatOpenAI(
+            model=chat_model, max_retries=0, timeout=3, max_completion_tokens=128,
+            reasoning_effort="none" if is_luna else None,
+            service_tier="default" if is_luna else None,
+            use_responses_api=False if is_luna else None,
+        )
         self.interpreter = chat.bind_tools(
             [INTENT_SCHEMA], tool_choice="intent", strict=True, parallel_tool_calls=False,
         )
