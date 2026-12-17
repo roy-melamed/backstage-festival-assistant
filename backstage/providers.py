@@ -66,24 +66,46 @@ class ProviderTimeout(TimeoutError):
     """The native chat client timed out before the application cutoff."""
 
 
+EMBEDDING_MAX_BYTES = 8000
+
+
+def _validate_embedding_text(text):
+    if not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > EMBEDDING_MAX_BYTES:
+        raise ValueError("Embedding input must contain 1 to 8000 UTF-8 bytes of nonblank text")
+
+
 class LangChainProvider:
     def __init__(self, embedding_model, chat_model=None):
         from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
         self.model = embedding_model
-        self.embeddings = OpenAIEmbeddings(model=embedding_model, max_retries=0, timeout=1.5)
+        self.embeddings = OpenAIEmbeddings(
+            model=embedding_model, max_retries=0, timeout=1.5, check_embedding_ctx_length=False,
+        )
         self.interpreter = None
         if chat_model is None:
             return
-        chat = ChatOpenAI(model=chat_model, max_retries=0, timeout=3, max_completion_tokens=128)
+        if chat_model == "gpt-6-luna":
+            chat = ChatOpenAI(
+                model=chat_model, max_retries=0, timeout=3, max_completion_tokens=128,
+                reasoning_effort="none", service_tier="default", use_responses_api=False,
+            )
+        else:
+            chat = ChatOpenAI(
+                model=chat_model, max_retries=0, timeout=3, max_completion_tokens=128,
+            )
         self.interpreter = chat.bind_tools(
             [INTENT_SCHEMA], tool_choice="intent", strict=True, parallel_tool_calls=False,
         )
 
     def embed_documents(self, texts):
+        texts = list(texts)
+        for text in texts:
+            _validate_embedding_text(text)
         return self.embeddings.embed_documents(texts)
 
     async def aembed_query(self, text):
+        _validate_embedding_text(text)
         return await self.embeddings.aembed_query(text)
 
     async def interpret(self, text, *, deadline):
