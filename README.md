@@ -1,5 +1,11 @@
 # Backstage
 
+**Live demo — pending authorization and verification**
+
+**Recorded fallback — pending authorization and verification**
+
+Try the local demo below without an API key. Select **Check the Neon Orchard transfer**, expand **Sources**, then select **What about my backpack?** to see how the venue change affects the follow-up.
+
 **Can I stay until the end of this set and still catch the next one?**
 
 Backstage is a festival concierge for Sidewave, a fictional one-day music festival. It combines published set times, schedule amendments, walking times, and venue rules in a chat with a timeline and expandable sources. This portfolio project includes a working local demo built around the [Sidewave snapshot](data/sidewave.json).
@@ -18,6 +24,20 @@ Compose starts PostgreSQL with pgvector, waits for it to become healthy, then ru
 
 The first build may download images and Python packages. The running demo uses local token-hash embeddings and requires no API key or model calls. The Compose app binds to loopback, and PostgreSQL is accessible to the Compose services. To stop the demo, run `docker compose down`. The named database volume persists across restarts.
 
+## Optional local live demo
+
+Paid use requires separate authorization. The default Compose command leaves live mode disabled. The optional `live` profile uses a separate database volume, the same version-pinned pgvector PostgreSQL image and native host architecture selection, including on ARM64 hosts with compatible images. It uses the same loopback port as the offline app. Stop the offline stack first.
+
+After authorization, supply your own `OPENAI_API_KEY` and a positive integer `DAILY_PROVIDER_TOKEN_CAP` through the shell environment. Keep both out of browser code, source control, screenshots and recordings. The cap covers ingestion and chat reservations in the live database. Failed calls retain their reservations. A fresh volume starts a new quota ledger.
+
+```sh
+docker compose --profile live up --build -d live-app
+docker compose --profile live ps -a
+curl --fail --show-error http://localhost:8000/health/ready
+```
+
+The live preparation service migrates the database and precomputes embeddings for the synthetic snapshot. Reusing the same snapshot and embedding model skips embedding ingestion. The live app accepts only the displayed presets. It requires a matching embedding model, successful query embedding and retrieval, and a provider verdict consistent with the checked fixture answer. Missing budget or unavailable inference leaves the question unanswered. Stop with `docker compose --profile live down`.
+
 ## Try the transfer and follow-up
 
 > **Fan** · Can I stay to the end of Neon Orchard and still get into Glass Harbor?
@@ -34,7 +54,7 @@ Open **Sources** to see the set end (S01), the venue change (U03), the walk (W05
 
 - **FastAPI** serves the browser UI and chat API from the same origin. Server-side sessions retain the resolved venue for follow-ups. The browser binds each transcript to its session and revision, and a stale turn receives HTTP 409.
 - **PostgreSQL and pgvector** store versioned snapshots, indexed full-text records, and embeddings. Ingestion validates fixture records and activates a complete snapshot atomically. Retrieval fuses keyword and vector ranks, then uses exact lookups for the act, day, venue, route, and policies. Published updates retire their predecessors from current results and preserve them in history.
-- **LangGraph** runs a bounded turn from intent resolution through retrieval, calculation, and validation. Python calculates arrival and latest departure against an inclusive entry cutoff. Answers are rendered from checked facts with short source extracts. Optional LangChain provider adapters are disabled in the Compose demo.
+- **LangGraph** runs a bounded turn from intent resolution through retrieval, calculation, and validation. Python calculates arrival and latest departure against an inclusive entry cutoff. Answers are rendered from checked facts with short source extracts. Optional LangChain provider adapters are disabled in the default Compose demo.
 
 The offline demo uses curated names and aliases, constrained question and policy forms, and fixed walking durations from one snapshot. Ambiguous names or bag sizes prompt a clarification. Missing routes, unsupported policies, and contradictory evidence can leave a question unanswered. The demo uses listed walking durations and does not estimate crowd delays.
 
@@ -50,4 +70,4 @@ BACKSTAGE_DB_TEST=0 .venv/bin/python -B -m unittest discover -s tests -v
 
 This exercises the [public demo cases](evals/demo.jsonl), decision regressions, and an in-process API session test. The pgvector integration tests require a separate database and are skipped by this command. The [offline CI workflow](.github/workflows/offline.yml) defines lint, type, coverage, pgvector integration, container build, and Chromium smoke checks, including the backpack follow-up and stale-tab response.
 
-Live inference and the keyword, vector, and hybrid retrieval benchmark remain pending, as does deployment verification. See the [architecture](docs/design.md) and [evaluation plan](docs/evaluation.md).
+Live inference, ARM64 startup, the keyword, vector, and hybrid retrieval benchmark, recording and deployment verification remain pending. After independent review and passing CI, freeze the candidate revision. With separate paid verification authorization, check fresh and repeated ingestion, real query embeddings, grounded inference, browser citations and history, follow-up context, rejected free text, quota exhaustion, concurrency and provider outage on that revision. Verify the recorded fallback independently before linking it. Attach sanitized revision, CI results, browser evidence and limit outcomes to the epic. Exclude secrets, session identifiers and private interfaces. Public activation requires separate authorization and verification before adding a live link. See the [architecture](docs/design.md) and [evaluation plan](docs/evaluation.md).

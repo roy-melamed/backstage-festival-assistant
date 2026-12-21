@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import math
+import os
 import re
 
 
@@ -83,8 +84,14 @@ class LangChainProvider:
             model=embedding_model, max_retries=0, timeout=1.5, check_embedding_ctx_length=False,
         )
         self.interpreter = None
+        self.demo_chat = None
         if chat_model is None:
             return
+        if os.environ.get("BACKSTAGE_DEMO") == "1":
+            self.demo_chat = ChatOpenAI(
+                model=chat_model, max_retries=0, timeout=3, max_completion_tokens=16,
+                temperature=0,
+            )
         if chat_model == "gpt-6-luna":
             chat = ChatOpenAI(
                 model=chat_model, max_retries=0, timeout=3, max_completion_tokens=128,
@@ -102,7 +109,21 @@ class LangChainProvider:
         texts = list(texts)
         for text in texts:
             _validate_embedding_text(text)
+        if os.environ.get("BACKSTAGE_DEMO") == "1":
+            # Keep the reserved fixture import within one SDK batch.
+            if not texts or len(texts) > 100 or sum(len(text.encode()) for text in texts) > 100_000:
+                raise ValueError("Demo fixture exceeds the embedding batch limit")
+            return self.embeddings.embed_documents(texts, chunk_size=100)
         return self.embeddings.embed_documents(texts)
+
+    async def demo_verdict(self, prompt):
+        chat = self.demo_chat
+        if chat is None or len(prompt.encode()) > 4096:
+            raise ValueError("Demo inference unavailable")
+        result = await chat.ainvoke([("human", prompt)])
+        if not isinstance(result.content, str) or result.content.strip() not in {"YES", "NO"}:
+            raise ValueError("Unverified demo verdict")
+        return result.content.strip()
 
     async def aembed_query(self, text):
         _validate_embedding_text(text)

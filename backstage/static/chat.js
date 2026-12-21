@@ -6,6 +6,14 @@ const message = document.querySelector("#message");
 const send = document.querySelector("#send");
 const status = document.querySelector("#status");
 const suggestions = document.querySelector("#suggestions");
+const followUp = document.querySelector("#follow-up");
+const transfer = suggestions.querySelector("button[data-prompt]").dataset.prompt;
+const liveDemo = document.documentElement.dataset.demo === "live";
+if (liveDemo) {
+  message.readOnly = true;
+  message.placeholder = "Choose a preset question above";
+  document.querySelector('label[for="message"]').textContent = "Live demo · preset questions only";
+}
 let revision = 0;
 let conversationId = null;
 let stale = false;
@@ -57,6 +65,8 @@ form.addEventListener("submit", async (event) => {
   busy = true;
   send.disabled = true;
   suggestions.hidden = true;
+  const retryFollowUp = !followUp.hidden;
+  followUp.hidden = true;
   message.value = "";
   status.textContent = "Checking the current records…";
   addTurn("You", question);
@@ -71,6 +81,7 @@ form.addEventListener("submit", async (event) => {
     if (response.ok) {
       revision = result.revision;
       conversationId = result.conversation;
+      followUp.hidden = !(question === transfer && result.sources?.some(source => source.id === "U03"));
     } else if (response.status === 409) {
       stale = true;
     }
@@ -82,14 +93,19 @@ form.addEventListener("submit", async (event) => {
   } finally {
     busy = false;
     send.disabled = stale;
+    if (liveDemo && !stale) suggestions.hidden = false;
+    if (!stale && message.value === question && retryFollowUp) followUp.hidden = false;
     status.textContent = "";
     message.focus();
   }
 });
 
-suggestions.addEventListener("click", (event) => {
+function submitPreset(event) {
   const button = event.target.closest("button[data-prompt]");
-  if (!button || busy) return;
+  if (!button || busy || stale) return;
   message.value = button.dataset.prompt;
   form.requestSubmit();
-});
+}
+
+suggestions.addEventListener("click", submitPreset);
+followUp.addEventListener("click", submitPreset);
