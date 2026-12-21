@@ -1,5 +1,6 @@
 """Offline fixture adapter and optional bounded LangChain adapters."""
 from array import array
+from functools import cached_property
 import asyncio
 import hashlib
 import math
@@ -125,6 +126,16 @@ class LangChainProvider:
             [INTENT_SCHEMA], tool_choice="intent", strict=True, parallel_tool_calls=False,
         )
 
+    @cached_property
+    def _demo_import_embeddings(self):
+        # One fixture batch can take longer than a query. Never change the
+        # client used for interactive embeddings, even during an import.
+        from langchain_openai import OpenAIEmbeddings
+
+        return OpenAIEmbeddings(
+            model=self.model, max_retries=0, timeout=12, check_embedding_ctx_length=False,
+        )
+
     def embed_documents(self, texts):
         texts = list(texts)
         for text in texts:
@@ -133,7 +144,7 @@ class LangChainProvider:
             # Keep the reserved fixture import within one SDK batch.
             if not texts or len(texts) > 100 or sum(len(text.encode()) for text in texts) > 100_000:
                 raise ValueError("Demo fixture exceeds the embedding batch limit")
-            vectors = self.embeddings.embed_documents(texts, chunk_size=100)
+            vectors = self._demo_import_embeddings.embed_documents(texts, chunk_size=100)
             if not isinstance(vectors, list) or len(vectors) != len(texts):
                 raise ValueError("Incomplete demo embedding batch")
             return [demo_vector(vector) for vector in vectors]

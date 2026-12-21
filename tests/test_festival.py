@@ -10,7 +10,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import psycopg
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Client, MockTransport, ReadTimeout, Response
 
 from backstage.api import DEMO_BAGS, DEMO_PRESETS, DEMO_TRANSFER, configured_app, create_app, demo_prompt
 from backstage.providers import LangChainProvider, OfflineEmbeddings
@@ -284,6 +284,52 @@ class LocalDemo(unittest.IsolatedAsyncioTestCase):
             })
             self.assertEqual(response.status_code, 400)
         db.rank.assert_not_awaited()
+
+    async def test_demo_import_timeout_does_not_change_query_or_non_demo_clients(self):
+        from langchain_openai import OpenAIEmbeddings
+        from openai import APITimeoutError
+
+        requests = []
+        model = "text-embedding-3-small"
+        texts = [row["text"] for row in FESTIVAL["records"]]
+
+        def respond(request):
+            self.assertEqual(str(request.url), "https://synthetic.invalid/v1/embeddings")
+            body = json.loads(request.content)
+            self.assertEqual(body["model"], model)
+            inputs = body["input"]
+            requests.append((inputs, request.extensions["timeout"]["read"]))
+            if inputs == ["timeout"]:
+                raise ReadTimeout("simulated provider timeout", request=request)
+            return Response(200, json={
+                "object": "list", "model": model,
+                "data": [{"object": "embedding", "index": i, "embedding": live_vector()}
+                         for i in range(len(inputs))],
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            })
+
+        with Client(transport=MockTransport(respond), trust_env=False) as sync:
+            async with AsyncClient(transport=MockTransport(respond), trust_env=False) as async_client:
+                def adapter(**kwargs):
+                    self.assertEqual(kwargs["max_retries"], 0)
+                    self.assertFalse(kwargs["check_embedding_ctx_length"])
+                    return OpenAIEmbeddings(**kwargs, api_key="offline-test-only",
+                                            base_url="https://synthetic.invalid/v1",
+                                            http_client=sync, http_async_client=async_client)
+
+                with (patch.dict(os.environ, {"BACKSTAGE_DEMO": "1"}, clear=True),
+                      patch("langchain_openai.OpenAIEmbeddings", side_effect=adapter)):
+                    provider = LangChainProvider(model)
+                    self.assertEqual(await provider.aembed_query("before"), live_vector())
+                    self.assertEqual(provider.embed_documents(texts), [live_vector()] * len(texts))
+                    with self.assertRaises(APITimeoutError):
+                        provider.embed_documents(["timeout"])
+                    self.assertEqual(await provider.aembed_query("after"), live_vector())
+                    os.environ.pop("BACKSTAGE_DEMO")
+                    LangChainProvider(model).embed_documents(["standard"])
+        self.assertEqual(requests, [
+            (["before"], 1.5), (texts, 12), (["timeout"], 12), (["after"], 1.5), (["standard"], 1.5),
+        ])
 
     def test_demo_ingestion_is_one_bounded_batch(self):
         with (patch.dict("os.environ", {"BACKSTAGE_DEMO": "1"}),
