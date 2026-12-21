@@ -28,5 +28,44 @@ services:
         condition: service_completed_successfully
     ports:
       - "127.0.0.1:8000:8000"
+  live-database:
+    profiles: [live]
+    image: pgvector/pgvector:0.8.0-pg16
+    environment:
+      POSTGRES_DB: backstage
+      POSTGRES_USER: backstage
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - live-festival-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U backstage -d backstage"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+  live-prepare:
+    profiles: [live]
+    build: .
+    environment: &live
+      DATABASE_URL: postgresql://backstage@live-database/backstage
+      BACKSTAGE_DEMO: "1"
+      LIVE_PROVIDER_ENABLED: "1"
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      DAILY_PROVIDER_TOKEN_CAP: ${DAILY_PROVIDER_TOKEN_CAP:-0}
+      EMBEDDING_MODEL: text-embedding-3-small
+      CHAT_MODEL: gpt-4o-mini-2024-07-18
+    depends_on:
+      live-database:
+        condition: service_healthy
+    command: ["sh", "-ec", "test -n \"$$OPENAI_API_KEY\" && test \"$$DAILY_PROVIDER_TOKEN_CAP\" -gt 0 && python -m backstage.storage migrate && python -m backstage.storage ingest --live-embeddings"]
+  live-app:
+    profiles: [live]
+    build: .
+    environment: *live
+    depends_on:
+      live-prepare:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8000:8000"
 volumes:
   festival-data:
+  live-festival-data:
