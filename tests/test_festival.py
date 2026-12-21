@@ -1,9 +1,20 @@
 """Verify the fictional source records and expected answers, independently of any LLM."""
+import asyncio
 from datetime import datetime, timedelta
 import json
+import os
 from pathlib import Path
 import unittest
+from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
 from zoneinfo import ZoneInfo
+
+import psycopg
+from httpx import ASGITransport, AsyncClient
+
+from backstage.api import DEMO_BAGS, DEMO_PRESETS, DEMO_TRANSFER, configured_app, create_app, demo_prompt
+from backstage.providers import LangChainProvider, OfflineEmbeddings
+from backstage.storage import Database, ingest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +34,273 @@ def current_at(when):
 def clock(value):
     return datetime.fromisoformat(FESTIVAL["day"] + "T" + value).replace(
         tzinfo=ZoneInfo(FESTIVAL["timezone"]))
+
+
+def live_vector(value=1.0):
+    return [value] + [0.0] * 1535
+
+
+def demo_client(db, **kwargs):
+    return AsyncClient(transport=ASGITransport(app=create_app(db, **kwargs)), base_url="https://sidewave.test")
+
+
+class LocalDemo(unittest.IsolatedAsyncioTestCase):
+    def test_presets_and_public_evidence(self):
+        page = (ROOT / "backstage/static/index.html").read_text()
+        script = (ROOT / "backstage/static/chat.js").read_text()
+        for question, (expected, ids) in DEMO_PRESETS.items():
+            self.assertIn(f'data-prompt="{question}"', page)
+            sources = [{"id": key, "extract": RECORDS[key]["text"]} for key in sorted(ids)]
+            prompt, verdict = demo_prompt(question, {"sources": sources})
+            self.assertEqual(verdict, expected)
+            self.assertLessEqual(len(prompt.encode()), 4096)
+            for source in sources:
+                self.assertIn(source["id"], prompt)
+            with self.assertRaises(ValueError):
+                demo_prompt(question, {"sources": sources[:-1]})
+        self.assertIn('evidence("Sources", result.sources)', script)
+        self.assertIn('followUp.addEventListener("click", submitPreset)', script)
+        self.assertNotIn("OPENAI_API_KEY", page + script)
+
+    def test_live_configuration_fails_closed(self):
+        with patch.dict("os.environ", {"BACKSTAGE_DEMO": "1"}, clear=True):
+            with self.assertRaises(RuntimeError):
+                configured_app()
+
+    async def test_default_and_live_preset_gate(self):
+        db = AsyncMock()
+        async with demo_client(db) as client:
+            self.assertNotIn('data-demo="live"', (await client.get("/")).text)
+        async with demo_client(db, demo=True) as client:
+            self.assertIn('data-demo="live"', (await client.get("/")).text)
+            for question, status in [("unlisted question", 400), (DEMO_TRANSFER, 503)]:
+                response = await client.post("/api/chat", json={
+                    "message": question, "turn_id": str(uuid4()), "revision": 0,
+                })
+                self.assertEqual(response.status_code, status)
+                self.assertEqual(response.json()["sources"], [])
+        db.snapshot.assert_not_awaited()
+
+    async def test_live_reservations_and_outages(self):
+        for failure in ("embedding-budget", "embedding-outage", "answer-budget", "answer-outage",
+                        "wrong-verdict", "changed-decision", "empty-rank", "success"):
+            with self.subTest(failure=failure):
+                db = AsyncMock()
+                db.snapshot.return_value = {"model": "live"}
+                db.rank.return_value = [] if failure == "empty-rank" else ["S01", "U03"]
+                db.commit_turn.return_value = True
+                events = []
+
+                async def reserve(bucket, amount, cap, deadline):
+                    if bucket == "provider-tokens":
+                        self.assertGreater(amount, 0)
+                        events.append("reserve")
+                        return failure != ("embedding-budget" if len(events) == 1 else "answer-budget")
+                    return True
+
+                async def embed(message):
+                    events.append("embed")
+                    if failure == "embedding-outage":
+                        raise TimeoutError
+                    return live_vector()
+
+                async def verdict(prompt):
+                    events.append("answer")
+                    if failure == "answer-outage":
+                        raise TimeoutError
+                    return "YES" if failure == "wrong-verdict" else "NO"
+
+                db.reserve.side_effect = reserve
+                provider = Mock(model="live", aembed_query=embed, demo_verdict=verdict)
+                request = {"kind": "transfer", "acts": ["neon-orchard", "glass-harbor"],
+                           "venues": [], "day": FESTIVAL["day"]}
+                answer = {"state": "answer", "message": "No. Leave by 20:33.",
+                          "sources": [{"id": key, "extract": RECORDS[key]["text"]}
+                                      for key in sorted(DEMO_PRESETS[DEMO_TRANSFER][1])],
+                          "timeline": [], "history": []}
+                if failure == "changed-decision":
+                    answer["message"] = "Yes. You have time."
+                with (patch("backstage.api.resolve", return_value=request),
+                      patch("backstage.api.Decision"),
+                      patch("backstage.api.calculate", new=AsyncMock(return_value=answer)),
+                      patch("backstage.api.validate", return_value=answer)):
+                    async with demo_client(db, provider=provider, cap=10000, demo=True) as client:
+                        response = await client.post("/api/chat", json={
+                            "message": DEMO_TRANSFER, "revision": 0, "turn_id": str(uuid4()),
+                        })
+                self.assertEqual(response.status_code, 200 if failure == "success" else 503)
+                expected = ["reserve", "embed", "reserve", "answer"]
+                length = {"embedding-budget": 1, "embedding-outage": 2,
+                          "empty-rank": 2, "changed-decision": 2, "answer-budget": 3}.get(failure, 4)
+                self.assertEqual(events, expected[:length])
+                if failure == "success":
+                    self.assertEqual(response.json()["sources"], answer["sources"])
+                    db.commit_turn.assert_awaited_once()
+                else:
+                    self.assertEqual(response.json()["sources"], [])
+                    db.commit_turn.assert_not_awaited()
+
+    async def test_bad_query_stops_before_rank_and_inference(self):
+        invalid = [None, [], [1.0], live_vector() + [0.0], "1" * 1536, tuple(live_vector())]
+        invalid.extend(live_vector(value) for value in (
+            False, True, "1", None, [1.0], float("nan"), float("inf"), -float("inf"),
+            0, -0.0, 1e-60, 1e-30, 1e35, 1e60, 10**400,
+        ))
+        for index, vector in enumerate(invalid):
+            with self.subTest(index=index):
+                db = AsyncMock()
+                db.snapshot.return_value = {"model": "live"}
+                db.reserve.return_value = True
+                provider = Mock(model="live", aembed_query=AsyncMock(return_value=vector),
+                                demo_verdict=AsyncMock(return_value="NO"))
+                with patch("backstage.api.resolve", return_value={"kind": "transfer", "day": FESTIVAL["day"],
+                                                                  "acts": ["neon-orchard", "glass-harbor"], "venues": []}):
+                    async with demo_client(db, provider=provider, cap=10000, demo=True) as client:
+                        response = await client.post("/api/chat", json={
+                            "message": DEMO_TRANSFER, "turn_id": str(uuid4()), "revision": 0,
+                        })
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.json()["sources"], [])
+                provider.aembed_query.assert_awaited_once()
+                db.rank.assert_not_awaited()
+                provider.demo_verdict.assert_not_awaited()
+                db.commit_turn.assert_not_awaited()
+                self.assertEqual(sum(call.args[0] == "provider-tokens" for call in db.reserve.await_args_list), 1)
+
+    async def test_presets_with_real_fixture_session(self):
+        from test_api_postgres import SessionStore
+
+        store = SessionStore()
+        store.query = AsyncMock(return_value=[("reserved",)])
+        store.snapshot = AsyncMock(return_value={**store.metadata, "model": "live"})
+        store.rank = AsyncMock(side_effect=[["S01", "U03"], ["V06"], ["V04"]])
+        provider = Mock(model="live", aembed_query=AsyncMock(return_value=live_vector()),
+                        demo_verdict=AsyncMock(side_effect=["NO", "NO", "YES"]))
+        async with demo_client(store, provider=provider, cap=10000, demo=True) as client:
+            conversation = None
+            for revision, question in enumerate([DEMO_TRANSFER, DEMO_BAGS, "Can I still enter Glasshouse at 20:45?"]):
+                response = await client.post("/api/chat", json={
+                    "message": question, "revision": revision, "conversation": conversation, "turn_id": str(uuid4()),
+                })
+                self.assertEqual(response.status_code, 200, response.text)
+                result = response.json()
+                conversation = result["conversation"]
+                self.assertCountEqual([source["id"] for source in result["sources"]], DEMO_PRESETS[question][1])
+                if question == DEMO_BAGS:
+                    self.assertIn("Backpacks are prohibited at Glasshouse.", result["message"])
+            # Last entry alone does not establish a transfer from Neon Orchard.
+            response = await client.post("/api/chat", json={
+                "message": DEMO_BAGS, "revision": 3, "conversation": conversation, "turn_id": str(uuid4()),
+            })
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(provider.aembed_query.await_count, 3)
+            self.assertEqual(provider.demo_verdict.await_count, 3)
+
+    async def test_attempt_refusal_precedes_provider_budget(self):
+        from test_api_postgres import SessionStore
+
+        store = SessionStore()
+        store.query = AsyncMock(return_value=[])
+        store.reserve = AsyncMock(return_value=True)
+        store.snapshot = AsyncMock(return_value={**store.metadata, "model": "live"})
+        provider = Mock(model="live", aembed_query=AsyncMock(), demo_verdict=AsyncMock())
+        async with demo_client(store, provider=provider, cap=10000, demo=True) as client:
+            response = await client.post("/api/chat", json={
+                "message": DEMO_TRANSFER, "revision": 0, "conversation": None, "turn_id": str(uuid4()),
+            })
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(store.reserve.await_count, 2)
+        provider.aembed_query.assert_not_awaited()
+        provider.demo_verdict.assert_not_awaited()
+
+    @unittest.skipUnless(os.environ.get("BACKSTAGE_DB_TEST") == "1", "requires isolated local pgvector")
+    async def test_failed_and_concurrent_first_attempts_share_rolling_limit(self):
+        db = Database(os.environ["DATABASE_URL"])
+        with psycopg.connect(db.dsn) as conn:
+            conn.execute((ROOT / "backstage/schema.sql").read_text())
+        db.snapshot = AsyncMock(return_value={"model": "live"})
+        db.reserve = AsyncMock(return_value=True)
+        provider = Mock(model="live", aembed_query=AsyncMock(side_effect=TimeoutError), demo_verdict=AsyncMock())
+        request = {"kind": "transfer", "acts": ["neon-orchard", "glass-harbor"],
+                   "venues": [], "day": FESTIVAL["day"]}
+        with patch("backstage.api.resolve", return_value=request):
+            async with demo_client(db, provider=provider, cap=10000, demo=True) as client:
+                async def send():
+                    return await client.post("/api/chat", json={
+                        "message": DEMO_TRANSFER, "revision": 0, "conversation": None, "turn_id": str(uuid4()),
+                    })
+
+                first = await send()
+                self.assertEqual(first.status_code, 503)
+                sid = first.cookies["__Host-backstage"]
+                replies = await asyncio.gather(*(send() for _ in range(15)))
+                self.assertCountEqual([reply.status_code for reply in replies], [503] * 11 + [429] * 4)
+                self.assertEqual(provider.aembed_query.await_count, 12)
+                self.assertEqual(sum(call.args[0] == "provider-tokens" for call in db.reserve.await_args_list), 12)
+                provider.demo_verdict.assert_not_awaited()
+                self.assertEqual((await db.session(sid, asyncio.get_running_loop().time() + 1))[0], 0)
+
+    @unittest.skipUnless(os.environ.get("BACKSTAGE_DB_TEST") == "1", "requires isolated local pgvector")
+    async def test_demo_pgvector_rejects_zero_before_usable_cosine_ranking(self):
+        db = Database(os.environ["DATABASE_URL"])
+        with psycopg.connect(db.dsn) as conn:
+            conn.execute((ROOT / "backstage/schema.sql").read_text())
+        raw = (ROOT / "data/sidewave.json").read_bytes()
+        provider = Mock(model="synthetic-demo-vector", embed_documents=lambda texts: [live_vector() for _ in texts],
+                        aembed_query=AsyncMock(side_effect=[live_vector(0.0), live_vector()]),
+                        demo_verdict=AsyncMock(return_value="NO"))
+        ingest(db.dsn, raw, provider)
+        self.addCleanup(ingest, db.dsn, raw, OfflineEmbeddings())
+        with psycopg.connect(db.dsn) as conn:
+            distance = conn.execute(
+                """SELECT embedding <=> %s::vector FROM records JOIN activation USING (digest) WHERE id='U03'""",
+                (str(live_vector()),),
+            ).fetchone()
+            self.assertEqual(distance, (0.0,))
+        db.rank = AsyncMock(wraps=db.rank)
+        async with demo_client(db, provider=provider, cap=10000, demo=True) as client:
+            async def send():
+                return await client.post("/api/chat", json={
+                    "message": DEMO_TRANSFER, "turn_id": str(uuid4()), "revision": 0, "conversation": None,
+                })
+
+            invalid = await send()
+            self.assertEqual(invalid.status_code, 503)
+            db.rank.assert_not_awaited()
+            provider.demo_verdict.assert_not_awaited()
+            valid = await send()
+            self.assertEqual(valid.status_code, 200, valid.text)
+            self.assertEqual(valid.json()["revision"], 1)
+            self.assertCountEqual([row["id"] for row in valid.json()["sources"]], ["S01", "U03", "W05", "V04"])
+            db.rank.assert_awaited_once()
+            provider.demo_verdict.assert_awaited_once()
+
+    async def test_follow_up_requires_destination(self):
+        db = AsyncMock()
+        db.reserve.return_value = True
+        async with demo_client(db, provider=Mock(), cap=10000, demo=True) as client:
+            response = await client.post("/api/chat", json={
+                "message": DEMO_BAGS, "turn_id": str(uuid4()), "revision": 0,
+            })
+            self.assertEqual(response.status_code, 400)
+        db.rank.assert_not_awaited()
+
+    def test_demo_ingestion_is_one_bounded_batch(self):
+        with (patch.dict("os.environ", {"BACKSTAGE_DEMO": "1"}),
+              patch("langchain_openai.OpenAIEmbeddings") as embeddings):
+            provider = LangChainProvider("text-embedding-3-small")
+            embeddings.return_value.embed_documents.return_value = [live_vector()]
+            provider.embed_documents(["festival schedule"])
+            embeddings.return_value.embed_documents.assert_called_once_with(
+                ["festival schedule"], chunk_size=100,
+            )
+            with self.assertRaises(ValueError):
+                provider.embed_documents(["record"] * 101)
+            self.assertEqual(embeddings.return_value.embed_documents.call_count, 1)
+            for bad in ([], [[1.0]], [live_vector(1e-60)], [live_vector(float("inf"))]):
+                embeddings.return_value.embed_documents.return_value = bad
+                with self.assertRaises(ValueError):
+                    provider.embed_documents(["festival schedule"])
 
 
 class FestivalFixtures(unittest.TestCase):

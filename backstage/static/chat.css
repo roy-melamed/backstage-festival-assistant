@@ -48,7 +48,7 @@ details li { margin: .4rem 0; }
 button, textarea { font: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: wait; opacity: .7; }
-#suggestions button {
+#suggestions button, #follow-up {
   border: 1px solid var(--line);
   background: transparent;
   color: inherit;
@@ -56,6 +56,8 @@ button:disabled { cursor: wait; opacity: .7; }
   padding: .55rem .8rem;
   text-align: left;
 }
+#follow-up { margin-bottom: 1.1rem; }
+#suggestions button:hover, #follow-up:hover { border-color: var(--accent); }
 label { display: block; margin-bottom: .45rem; font-weight: 650; }
 .composer { display: flex; align-items: stretch; gap: .6rem; }
 textarea {
