@@ -1,6 +1,6 @@
 # FEST-2 · Backstage architecture
 
-The Product Owner approved the brief for private implementation and verified Jira role labels on 2026-12-11. The brief digest matches the project configuration. The design implements Jim’s [requirements](requirements.md) for the fictional Sidewave festival.
+The Product Owner approved the brief for private implementation and verified Jira role labels on 2026-12-11. The design implements Jim’s [requirements](requirements.md) for the fictional Sidewave festival.
 
 ## Service and storage
 
@@ -68,4 +68,4 @@ FEST-5 freezes a separate evaluation set before tuning. Measure keyword, exact v
 
 ## Dependency reconciliation
 
-Mapped the existing local dispatcher entries to the delivery plan. FEST-1 supplies requirements to FEST-2. FEST-2 supplies this design to FEST-3 (Ryan, build). FEST-4 (Dwight, review) depends on FEST-3 and records the exact reviewed revision. FEST-5 (Pam, QA) depends on FEST-4 and verifies the reviewed work on the frozen candidate, with an authorized target for any target-dependent checks. Michael’s dispatcher verifies live Jira Blocks links and owns handoffs. Human candidate acceptance and production authorization remain separate.
+FEST-1 supplies requirements to FEST-2. Human candidate acceptance and production authorization remain separate.

@@ -1,7 +1,5 @@
 # FEST-1 · Sidewave product requirements
 
-**Owner** — Jim (product scope and acceptance criteria).
-
 ## Product scope
 
 Backstage is one festival concierge for visitors to the fictional Sidewave festival. It answers practical questions about clashing sets, last-minute schedule changes, walking transfers, and venue entry and bag rules. The visitor uses one chat screen with a visual timeline and expandable source evidence.
@@ -42,7 +40,7 @@ Pass all eight cases. Display the cited document IDs and short supporting extrac
 
 ## Evidence
 
-- [Project brief](brief.md) defines the product direction. Its SHA-256 matches [squad.config.json](squad.config.json).
+- [Project brief](brief.md) defines the product direction.
 - [Evaluation plan](evaluation.md) defines the schedule, citation, and evidence checks.
 - [Sidewave snapshot](../data/sidewave.json) contains the fictional source records, and [demo cases](../evals/demo.jsonl) contain the exact prompts and expected outcomes.
 - [Fixture tests](../tests/test_festival.py) cover all eight cases across six offline tests. Run `python3 -m unittest discover -s tests`. Live inference, UI behavior, and deployment require separate verification.
