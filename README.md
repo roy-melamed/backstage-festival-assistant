@@ -73,21 +73,15 @@ One chat turn, and where the next suggested question comes from:
 
 ```mermaid
 flowchart TD
-    question["Visitor question"] --> resolve["Resolve the question: acts, venues, day and intent, using session context"]
-    resolve -. "AI on and no intent found" .-> interpret["Model proposes an intent, which code checks"]
+    question["Question"] --> resolve["Resolve act, venue and day"]
+    resolve --> search["Search and exact lookups"]
+    resolve -. "AI on, intent unclear" .-> interpret["Model proposes an intent"]
     interpret -.-> search
-    resolve --> search["Retrieve: keyword and vector search over current records"]
-    search --> lookup["Exact lookups: set times, walks, last entry, bag rules"]
-    lookup --> calculate["Calculate in Python"]
-    calculate --> validate["Validate against the retrieved records"]
-    validate --> answer["Answer with sources"]
-    answer --> source{"Suggested question: is AI on?"}
-    source -- "no" --> list["Fixed list"]
-    source -- "yes" --> model["Model proposals, then the fixed list as fallback"]
-    list --> check["Check against current records"]
-    model --> check
-    check --> box["Suggestion in the empty message box"]
-    box -- "Tab, then Send" --> question
+    search --> calculate["Calculate and validate"]
+    calculate --> answer["Answer with sources"]
+    answer --> next["Next question: fixed list, or a model if AI is on"]
+    next --> check["Check against current records"]
+    check -- "Tab, then Send" --> question
 ```
 
 - **FastAPI** serves the browser UI and chat API from the same origin. Server-side sessions retain the resolved venue for follow-ups. The browser binds each transcript to its session and revision, and a stale turn receives HTTP 409.
