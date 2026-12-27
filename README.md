@@ -22,7 +22,22 @@ curl --fail --show-error http://localhost:8000/health/ready
 
 Compose starts PostgreSQL with pgvector, waits for it to become healthy, then runs migrations and imports the bundled snapshot in the one-shot `prepare` service. The app starts after `prepare` exits successfully. Once readiness returns `{"status":"ready"}`, open [http://localhost:8000](http://localhost:8000) in a browser. If startup is still in progress, check `docker compose ps -a` and `docker compose logs database prepare app` before checking readiness again.
 
-The first build may download images and Python packages. The running demo uses local token-hash embeddings and requires no API key or model calls. The Compose app binds to loopback, and PostgreSQL is accessible to the Compose services. To stop the demo, run `docker compose down`. The named database volume persists across restarts.
+The first build may download images and Python packages. With default settings, the running demo uses local token-hash embeddings and requires no API key or model calls. The Compose app binds to loopback, and PostgreSQL is accessible to the Compose services. To stop the demo, run `docker compose down`. The named database volume persists across restarts.
+
+The empty message box suggests one next question that the records can answer. Press **Tab** to put it in the box as plain text, then send it yourself. Each answer brings a new suggestion. Without AI, the suggestion comes from a fixed list.
+
+### Switch on AI suggestions
+
+Switching on AI suggestions is paid use of your OpenAI account, so only do it when you accept the cost. Give the local app three settings through the shell environment, then start it:
+
+```sh
+export LIVE_PROVIDER_ENABLED=1
+export OPENAI_API_KEY=<your key>
+export DAILY_PROVIDER_TOKEN_CAP=<positive integer>
+docker compose up --build -d
+```
+
+With these settings, the model also helps interpret free-text questions, and it writes suggested questions. Every model call counts against `DAILY_PROVIDER_TOKEN_CAP`. If a call fails or the cap is used up, the app falls back to its fixed questions and the free-text rules. Leave `LIVE_PROVIDER_ENABLED` unset or `0` to turn this off again. If the key is empty, the app starts without AI and logs one warning.
 
 ## Optional local live demo
 

@@ -716,8 +716,12 @@ def configured_app():
     cap = int(os.environ.get("DAILY_PROVIDER_TOKEN_CAP", "0"))
     provider = None
     demo = os.environ.get("BACKSTAGE_DEMO") == "1"
-    if demo and (not enabled or cap <= 0 or not os.environ.get("OPENAI_API_KEY", "").strip()):
+    keyed = bool(os.environ.get("OPENAI_API_KEY", "").strip())
+    if demo and (not enabled or cap <= 0 or not keyed):
         raise RuntimeError("Live demo requires an enabled provider, a key and a positive budget")
-    if enabled and cap > 0:
+    if enabled and cap > 0 and not keyed:
+        # Values are left out so the log never shows the cap or the models.
+        LOG.warning("AI suggestions are off because OPENAI_API_KEY is empty")
+    elif enabled and cap > 0:
         provider = LangChainProvider(os.environ["EMBEDDING_MODEL"], os.environ["CHAT_MODEL"])
     return create_app(provider=provider, cap=cap, origin=os.environ.get("PUBLIC_ORIGIN"), demo=demo)
