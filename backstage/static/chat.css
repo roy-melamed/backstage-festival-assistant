@@ -78,6 +78,21 @@ textarea {
   padding: .6rem 1rem;
   font-weight: 750;
 }
+#accept-suggestion {
+  margin-top: .45rem;
+  padding: .2rem 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: .8rem;
+}
+#accept-suggestion kbd {
+  border: 1px solid var(--line);
+  border-radius: .3rem;
+  padding: .1rem .35rem;
+  color: var(--accent);
+  font: inherit;
+}
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 #status { color: var(--muted); margin: .55rem 0 0; }
 #status:empty { margin: 0; }
