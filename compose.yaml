@@ -22,7 +22,13 @@ services:
     command: ["sh", "-ec", "python -m backstage.storage migrate && python -m backstage.storage ingest"]
   app:
     build: .
-    environment: *offline
+    environment:
+      DATABASE_URL: postgresql://backstage@database/backstage
+      LIVE_PROVIDER_ENABLED: ${LIVE_PROVIDER_ENABLED:-0}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      DAILY_PROVIDER_TOKEN_CAP: ${DAILY_PROVIDER_TOKEN_CAP:-0}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
+      CHAT_MODEL: ${CHAT_MODEL:-gpt-4o-mini-2024-07-18}
     depends_on:
       prepare:
         condition: service_completed_successfully

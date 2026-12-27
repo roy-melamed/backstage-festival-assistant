@@ -67,6 +67,49 @@ class LocalDemo(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 configured_app()
 
+    def test_live_demo_without_key_fails_closed(self):
+        environ = {"BACKSTAGE_DEMO": "1", "LIVE_PROVIDER_ENABLED": "1", "DAILY_PROVIDER_TOKEN_CAP": "7351"}
+        with (patch.dict("os.environ", environ, clear=True),
+              patch("backstage.api.LangChainProvider") as provider):
+            with self.assertRaises(RuntimeError):
+                configured_app()
+        provider.assert_not_called()
+
+    def test_provider_off_by_default(self):
+        with (patch.dict("os.environ", {}, clear=True),
+              patch("backstage.api.LangChainProvider") as provider,
+              patch("backstage.api.create_app") as create):
+            configured_app()
+        provider.assert_not_called()
+        self.assertIsNone(create.call_args.kwargs["provider"])
+        self.assertEqual(create.call_args.kwargs["cap"], 0)
+
+    def test_enabled_without_key_starts_without_provider(self):
+        environ = {"LIVE_PROVIDER_ENABLED": "1", "DAILY_PROVIDER_TOKEN_CAP": "7351",
+                   "EMBEDDING_MODEL": "embed-model-x", "CHAT_MODEL": "chat-model-x"}
+        with (patch.dict("os.environ", environ, clear=True),
+              patch("backstage.api.LangChainProvider") as provider,
+              patch("backstage.api.create_app") as create,
+              self.assertLogs("uvicorn.error", "WARNING") as logs):
+            configured_app()
+        provider.assert_not_called()
+        self.assertIsNone(create.call_args.kwargs["provider"])
+        self.assertEqual(len(logs.records), 1)
+        for value in ("7351", "embed-model-x", "chat-model-x"):
+            self.assertNotIn(value, logs.output[0])
+
+    def test_enabled_with_key_builds_provider(self):
+        environ = {"LIVE_PROVIDER_ENABLED": "1", "DAILY_PROVIDER_TOKEN_CAP": "7351",
+                   "OPENAI_API_KEY": "offline-test-only", "EMBEDDING_MODEL": "embed-model-x",
+                   "CHAT_MODEL": "chat-model-x"}
+        with (patch.dict("os.environ", environ, clear=True),
+              patch("backstage.api.LangChainProvider") as provider,
+              patch("backstage.api.create_app") as create):
+            configured_app()
+        provider.assert_called_once_with("embed-model-x", "chat-model-x")
+        self.assertIs(create.call_args.kwargs["provider"], provider.return_value)
+        self.assertEqual(create.call_args.kwargs["cap"], 7351)
+
     async def test_default_and_live_preset_gate(self):
         db = AsyncMock()
         async with demo_client(db) as client:
