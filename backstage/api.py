@@ -21,7 +21,7 @@ from starlette.requests import ClientDisconnect
 
 from .providers import LangChainProvider, OfflineEmbeddings, ProviderTimeout, demo_vector
 from .storage import Database, SessionContext
-from .turn import Decision, apply_intent_proposal, calculate, resolve, validate
+from .turn import Decision, apply_intent_proposal, calculate, decide, resolve, validate
 
 LOG = logging.getLogger("uvicorn.error")
 STATIC = Path(__file__).with_name("static")
@@ -44,6 +44,23 @@ DEMO_PRESETS = {
     "Can I still enter Glasshouse at 20:45?": ("YES", {"V04"}),
     DEMO_BAGS: ("NO", {"U03", "V06"}),
 }
+# Offered in this order. Each one is checked against current records before it is shown.
+SUGGESTIONS = (
+    DEMO_TRANSFER,
+    DEMO_BAGS,
+    "Is Glass Harbor still playing at Main Field at 21:15?",
+    "Can I still enter Glasshouse at 20:45?",
+    "Can I bring a small 12-litre backpack into Main Field?",
+    "When does Neon Orchard play?",
+    "How long is the walk from Dune Stage to Glasshouse?",
+)
+ANSWERED_STATES = {"answer", "calculate"}
+ASKED_QUESTIONS = 10
+ASKED_CHARACTERS = 200
+CONCURRENT_SUGGESTIONS = 2
+DAILY_SUGGESTIONS_PER_ADDRESS = 240
+DAILY_SUGGESTIONS = 4_000
+SUGGESTION_TIMEOUT = 2
 
 
 def demo_prompt(message, answer):
@@ -270,7 +287,16 @@ def graph(db, provider, cap, *, demo=False):
     return builder.compile()
 
 
-async def payload(request):
+async def answerable(db, snapshot, context, question, deadline):
+    """Whether the current records answer this question here. Makes no provider call."""
+    request = resolve(question, snapshot, context)
+    if request.get("error"):
+        return False
+    result = await decide(db, snapshot, request, deadline, [])
+    return result["state"] in ANSWERED_STATES and bool(result["sources"])
+
+
+async def read_body(request):
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
         raise Rejected(400, "Send a JSON chat request.")
     body = bytearray()
@@ -278,24 +304,48 @@ async def payload(request):
         if len(body) + len(chunk) > REQUEST_BYTES:
             raise Rejected(400, "The chat request is too large.")
         body.extend(chunk)
+    return body
+
+
+def conversation_reference(data):
+    revision = data["revision"]
+    bound = "conversation" in data
+    conversation = data.get("conversation")
+    if (conversation is not None and (not isinstance(conversation, str)
+                                     or not re.fullmatch(r"[a-f0-9]{64}", conversation))
+            or (bound and conversation is None and revision != 0)
+            or type(revision) is not int or not 0 <= revision < 2**31):
+        raise ValueError
+    return revision, bound, conversation
+
+
+async def payload(request):
+    body = await read_body(request)
     try:
         data = json.loads(body)
         message = data["message"]
         turn_id = UUID(data["turn_id"])
-        revision = data["revision"]
-        bound = "conversation" in data
-        conversation = data.get("conversation")
-        if (conversation is not None and (not isinstance(conversation, str)
-                                         or not re.fullmatch(r"[a-f0-9]{64}", conversation))
-                or (bound and conversation is None and revision != 0)):
-            raise ValueError
-        if (not isinstance(message, str) or not message.strip() or len(message) > 2000
-                or "\x00" in message or type(revision) is not int or not 0 <= revision < 2**31):
+        revision, bound, conversation = conversation_reference(data)
+        if not isinstance(message, str) or not message.strip() or len(message) > 2000 or "\x00" in message:
             raise ValueError
         message.encode("utf-8")
     except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
         raise Rejected(400, "Send a message of 1 to 2,000 characters and a valid turn reference.") from None
     return message.strip(), turn_id, revision, bound, conversation
+
+
+async def suggestion_payload(request):
+    body = await read_body(request)
+    try:
+        data = json.loads(body)
+        revision, bound, conversation = conversation_reference(data)
+        asked = data["asked"]
+        if (not isinstance(asked, list) or len(asked) > ASKED_QUESTIONS
+                or any(not isinstance(item, str) or len(item) > ASKED_CHARACTERS for item in asked)):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        raise Rejected(400, "Send a valid suggestion request.") from None
+    return asked, revision, bound, conversation
 
 
 def session_cookie(request):
@@ -345,11 +395,24 @@ async def reserve_demo_attempt(db, sid, revision, deadline):
         raise Rejected(429, "Too many messages. Try again in a minute.")
 
 
-def create_app(db=None, *, provider=None, cap=0, origin=None, demo=False):
+def quota_key(request):
+    address = request.client.host if request.client else ""
+    try:
+        peer = ipaddress.ip_address(address).compressed
+    except ValueError:
+        peer = "unknown"
+    # Daily quota keys retain only a rotating address digest.
+    day = datetime.now(timezone.utc).date().isoformat()
+    return sha256((day + ":" + peer).encode()).hexdigest()
+
+
+def create_app(db=None,*, provider=None, cap=0, origin=None, demo=False):
     db = db if db is not None else Database(os.environ.get("DATABASE_URL", ""))
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     flow = graph(db, provider, cap, demo=demo)
     slots = asyncio.Semaphore(CONCURRENT_TURNS)
+    # Kept apart from chat turns so suggestions never queue ahead of them.
+    suggestion_slots = asyncio.Semaphore(CONCURRENT_SUGGESTIONS)
     page = (STATIC / "index.html").read_text(encoding="utf-8")
     if demo:
         page = page.replace('<html lang="en">', '<html lang="en" data-demo="live">', 1)
@@ -417,14 +480,7 @@ def create_app(db=None, *, provider=None, cap=0, origin=None, demo=False):
                     db_start = loop.time()
                     deadline = db_start + 1
                     snapshot = await db.snapshot(deadline)
-                    address = request.client.host if request.client else ""
-                    try:
-                        peer = ipaddress.ip_address(address).compressed
-                    except ValueError:
-                        peer = "unknown"
-                    # Daily quota keys retain only a rotating address digest.
-                    day = datetime.now(timezone.utc).date().isoformat()
-                    key = sha256((day + ":" + peer).encode()).hexdigest()
+                    key = quota_key(request)
                     if not await db.reserve("requests", 1, DAILY_REQUESTS, deadline):
                         raise Rejected(429, "The daily chat limit has been reached.")
                     if not await db.reserve("peer:" + key, 1, DAILY_REQUESTS_PER_ADDRESS, deadline):
@@ -496,6 +552,51 @@ def create_app(db=None, *, provider=None, cap=0, origin=None, demo=False):
             response.set_cookie(name, new_id, secure=name == COOKIE, httponly=True,
                                 samesite="strict", path="/")
         return response
+
+    @app.post("/api/suggestion")
+    async def suggestion(request: Request):
+        # Read-only: no session, cookie, context or chat quota is touched.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + SUGGESTION_TIMEOUT
+        status = 200
+        suggested: str | None = None
+        try:
+            async with asyncio.timeout_at(deadline):
+                if not same_origin(request, origin):
+                    raise Rejected(400, "Chat requests must come from this site.")
+                asked, revision, bound, conversation = await suggestion_payload(request)
+                if not demo:
+                    async with suggestion_slots:
+                        suggested = await suggest(request, asked, revision, bound, conversation, deadline)
+        except Rejected as error:
+            status = error.status
+        except ClientDisconnect:
+            status = 400
+        except Exception as error:
+            # A missing suggestion must never look like a broken chat.
+            LOG.warning("suggestion unavailable error=%s", type(error).__name__)
+        return JSONResponse({"suggestion": suggested}, status_code=status,
+                            headers={"Cache-Control": "no-store"})
+
+    async def suggest(request, asked, revision, bound, conversation, deadline):
+        snapshot = await db.snapshot(deadline)
+        if not await db.reserve("suggestions", 1, DAILY_SUGGESTIONS, deadline):
+            return None
+        if not await db.reserve("suggestion-peer:" + quota_key(request), 1,
+                                DAILY_SUGGESTIONS_PER_ADDRESS, deadline):
+            return None
+        sid = request.cookies.get(session_cookie(request), "")
+        context: SessionContext = {}
+        current = not bound or conversation == conversation_id(sid)
+        if current and re.fullmatch(r"[a-f0-9]{64}", sid):
+            session = await db.session(sid, deadline)
+            if session and session[0] == revision:
+                context = session[1]
+        seen = {item.strip().casefold() for item in asked}
+        for question in SUGGESTIONS:
+            if question.casefold() not in seen and await answerable(db, snapshot, context, question, deadline):
+                return question
+        return None
 
     return app
 
