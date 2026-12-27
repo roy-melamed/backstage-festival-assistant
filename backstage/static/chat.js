@@ -54,7 +54,7 @@ async function requestSuggestion() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ asked, revision, conversation: conversationId }),
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(6000),
     });
     const result = await response.json();
     if (request !== suggestionRequest || !response.ok || typeof result.suggestion !== "string") return;

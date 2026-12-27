@@ -28,7 +28,7 @@ The first build may download images and Python packages. The running demo uses l
 
 Paid use requires separate authorization. The default Compose command leaves live mode disabled. The optional `live` profile uses a separate database volume, the same version-pinned pgvector PostgreSQL image and native host architecture selection, including on ARM64 hosts with compatible images. It uses the same loopback port as the offline app. Stop the offline stack first.
 
-After authorization, supply your own `OPENAI_API_KEY` and a positive integer `DAILY_PROVIDER_TOKEN_CAP` through the shell environment. Keep both out of browser code, source control, screenshots and recordings. The cap covers ingestion and chat reservations in the live database. Failed calls retain their reservations. A fresh volume starts a new quota ledger.
+After authorization, supply your own `OPENAI_API_KEY` and a positive integer `DAILY_PROVIDER_TOKEN_CAP` through the shell environment. Keep both out of browser code, source control, screenshots and recordings. The cap covers ingestion, chat and suggested-question reservations in the live database. Failed calls retain their reservations. A fresh volume starts a new quota ledger.
 
 ```sh
 docker compose --profile live up --build -d live-app
