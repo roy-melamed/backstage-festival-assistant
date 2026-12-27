@@ -18,6 +18,52 @@ let revision = 0;
 let conversationId = null;
 let stale = false;
 let busy = false;
+const acceptHint = document.querySelector("#accept-suggestion");
+const defaultPlaceholder = message.placeholder;
+const asked = [];
+let suggestion = null;
+// Replies to any request older than this are ignored.
+let suggestionRequest = 0;
+
+function showSuggestion() {
+  if (liveDemo) return;
+  message.placeholder = suggestion || defaultPlaceholder;
+  acceptHint.hidden = !suggestion || message.value !== "";
+  if (acceptHint.hidden) message.removeAttribute("aria-describedby");
+  else message.setAttribute("aria-describedby", acceptHint.id);
+}
+
+function dropSuggestion() {
+  suggestionRequest += 1;
+  suggestion = null;
+  showSuggestion();
+}
+
+function acceptSuggestion() {
+  message.value = suggestion;
+  message.focus();
+  message.setSelectionRange(message.value.length, message.value.length);
+  showSuggestion();
+}
+
+async function requestSuggestion() {
+  if (liveDemo || stale) return;
+  const request = ++suggestionRequest;
+  try {
+    const response = await fetch("/api/suggestion", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ asked, revision, conversation: conversationId }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const result = await response.json();
+    if (request !== suggestionRequest || !response.ok || typeof result.suggestion !== "string") return;
+    suggestion = result.suggestion;
+    showSuggestion();
+  } catch {
+    // The chat works without a suggestion.
+  }
+}
 
 function element(tag, text, className) {
   const item = document.createElement(tag);
@@ -68,6 +114,10 @@ form.addEventListener("submit", async (event) => {
   const retryFollowUp = !followUp.hidden;
   followUp.hidden = true;
   message.value = "";
+  // Cut by code point, which is how the server counts characters.
+  asked.push(Array.from(question).slice(0, 200).join(""));
+  if (asked.length > 10) asked.shift();
+  dropSuggestion();
   status.textContent = "Checking the current records…";
   addTurn("You", question);
   try {
@@ -97,8 +147,23 @@ form.addEventListener("submit", async (event) => {
     if (!stale && message.value === question && retryFollowUp) followUp.hidden = false;
     status.textContent = "";
     message.focus();
+    showSuggestion();
+    requestSuggestion();
   }
 });
+
+message.addEventListener("input", showSuggestion);
+message.addEventListener("keydown", (event) => {
+  if (message.value !== "" || event.isComposing) return;
+  if (event.key === "Escape") {
+    dropSuggestion();
+  } else if (event.key === "Tab" && suggestion
+      && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    event.preventDefault();
+    acceptSuggestion();
+  }
+});
+acceptHint.addEventListener("click", acceptSuggestion);
 
 function submitPreset(event) {
   const button = event.target.closest("button[data-prompt]");
@@ -109,3 +174,4 @@ function submitPreset(event) {
 
 suggestions.addEventListener("click", submitPreset);
 followUp.addEventListener("click", submitPreset);
+requestSuggestion();
