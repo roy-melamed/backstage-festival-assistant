@@ -4,7 +4,7 @@ The Product Owner approved the brief for private implementation and verified Jir
 
 ## Service and storage
 
-One Python FastAPI container serves the same-origin chat, timeline and expandable evidence, plus `POST /api/chat`, `GET /health/live` and `GET /health/ready`. PostgreSQL with pgvector is the persistent store. LangChain wraps the embedding and model providers. LangGraph runs the turn. Ingestion and migrations run as commands from the same image. Liveness checks the process. Readiness checks the database, schema and active complete snapshot without calling a model.
+One Python FastAPI container serves the same-origin chat, timeline and expandable evidence, plus `POST /api/chat`, `POST /api/suggestion` (a next question that leaves the conversation unchanged; an enabled model proposes it after the first one, a fixed list is the fallback, and either is checked against current records), `GET /health/live` and `GET /health/ready`. PostgreSQL with pgvector is the persistent store. LangChain wraps the embedding and model providers. LangGraph runs the turn. Ingestion and migrations run as commands from the same image. Liveness checks the process. Readiness checks the database, schema and active complete snapshot without calling a model.
 
 | Data | Representation |
 | --- | --- |

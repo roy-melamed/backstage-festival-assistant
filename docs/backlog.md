@@ -1,5 +1,7 @@
 # Backstage delivery plan
 
+> This is the original plan, kept as a record. Current work is on the FEST board in Jira.
+
 Five work items are tracked on the FEST Kanban board. These stable planning names are separate from Jira issue keys. Use the Agents account for squad writes, verify assignment after creation and record the returned key once. Record dependencies and evidence in each issue. Never create a duplicate when a previous request has an unknown outcome.
 
 At project startup, automatically verify the Agents connection and check that the FEST board has real columns in the intended order with corresponding Jira statuses and available workflow transitions. The intended board order is **To Do → In Progress → Code Review → Ready For Testing → Testing → QA Failed → Evidence Review → Approved → Deployed to Production → Removed from MVP → Demo verified**. Preserve **Done** for completed non-release tasks when available. Use QA Failed for failed verification and Removed from MVP for scope removals. Report each provisioning gap once and continue eligible work on available stages. Hold work that requires a missing stage or transition, and never bypass QA, required approvals or holds.
