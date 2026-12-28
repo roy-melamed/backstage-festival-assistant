@@ -24,7 +24,7 @@ To try the suggested question, leave the message box empty, press **Tab**, then 
 
 ## The suggested question
 
-The empty message box suggests one next question. Every suggestion is checked against the current records before it is shown. **Tab** puts it in the box as plain text, and you send it yourself. By default, it comes from a fixed list.
+The empty message box suggests one next question. Every suggestion is checked against the current records before it is shown. **Tab** puts it in the box as plain text, and you send it yourself. **Enter** sends the message, and **Shift+Enter** starts a new line. By default, the suggestion comes from a fixed list.
 
 ### Switch on AI suggestions
 
