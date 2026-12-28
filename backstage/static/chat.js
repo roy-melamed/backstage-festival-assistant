@@ -154,6 +154,11 @@ form.addEventListener("submit", async (event) => {
 
 message.addEventListener("input", showSuggestion);
 message.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing && !liveDemo) {
+    event.preventDefault();
+    form.requestSubmit();
+    return;
+  }
   if (message.value !== "" || event.isComposing) return;
   if (event.key === "Escape") {
     dropSuggestion();
